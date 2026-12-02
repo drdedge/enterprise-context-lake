@@ -7,6 +7,7 @@ import { Header } from "./components/Header";
 import { HomeView } from "./components/HomeView";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { MyContextView } from "./components/MyContextView";
+import { SkillsView } from "./components/SkillsView";
 import { TableView, type TableFilterState } from "./components/TableView";
 import { UploadTriageDrawer } from "./components/UploadTriageDrawer";
 import { ViewportAgentPanel } from "./components/ViewportAgentPanel";
@@ -31,7 +32,7 @@ import { FALLBACK_PERSONAS, TEMPORAL_SNAPSHOTS } from "./utils/platform";
 function getInitialView(): ViewKey {
   const params = new URLSearchParams(window.location.search);
   const v = params.get("view");
-  if (v === "home" || v === "table" || v === "graph" || v === "memory") {
+  if (v === "home" || v === "table" || v === "graph" || v === "skills" || v === "memory") {
     return v;
   }
   return "home";
@@ -320,6 +321,7 @@ export function App() {
       es.addEventListener("claim_written", bump);
       es.addEventListener("conflict_resolved", bump);
       es.addEventListener("snapshot_published", bump);
+      es.addEventListener("skill_context_changed", bump);
     } catch {
       // SSE optional in static preview
     }
@@ -487,6 +489,17 @@ export function App() {
               onSelectEntity={handleSelectEntity}
               onVisibleEntityIdsChange={setVisibleEntityIds}
               dataEpoch={dataEpoch}
+            />
+          ) : activeView === "skills" ? (
+            <SkillsView
+              auth={auth}
+              me={me}
+              snapshot={snapshot}
+              entities={entities}
+              topics={topics}
+              dataEpoch={dataEpoch}
+              onSelectEntity={handleSelectEntity}
+              onMutated={handleMutated}
             />
           ) : (
             <MyContextView

@@ -24,6 +24,16 @@ import type {
   PrincipalMeDTO,
   PromoteMemoryResponseDTO,
   SearchResponseDTO,
+  ApprovalAgentBoundsDTO,
+  ApprovalAgentRunResultDTO,
+  ApprovalAgentStatusDTO,
+  SkillChangesFeedDTO,
+  SkillContextPackDTO,
+  SkillDetailDTO,
+  SkillMutationResponseDTO,
+  SkillSubscriptionInputDTO,
+  SkillSubscriptionProposalDTO,
+  SkillSummaryDTO,
   StreamResponseDTO,
   TopicDTO,
   TopicsResponseDTO,
@@ -73,7 +83,7 @@ function buildQuery(
 async function requestJson<T>(
   path: string,
   auth: AuthContextState,
-  init?: RequestInit & { extraHeaders?: Record<string, string> },
+  init?: RequestInit & { extraHeaders?: Record<string, string>; allow202?: boolean },
 ): Promise<T> {
   const isFormData = init?.body instanceof FormData;
   const headers = buildHeaders(auth, {
@@ -100,11 +110,16 @@ async function requestJson<T>(
   }
 
   const body = (await response.json()) as T;
-  if (response.status === 202) {
-    const pending = (body as { pending_approval?: { message?: string; change_id?: string } }).pending_approval;
+  if (response.status === 202 && !init?.allow202) {
+    const raw = body as { pending_approval?: { message?: string; change_id?: string } | boolean; change_id?: string };
+    const pending = raw.pending_approval;
     if (pending) {
+      const msg =
+        typeof pending === "object" && pending !== null
+          ? pending.message || `Sent for approval as ${pending.change_id || raw.change_id || ""}`
+          : `Sent for approval as ${raw.change_id || ""}`;
       // The write was filed as a proposed change set that needs approval (ADR-007).
-      throw new ApiError(202, "pending_approval", pending.message || `Sent for approval as ${pending.change_id}`);
+      throw new ApiError(202, "pending_approval", msg.trim());
     }
   }
   return body;
@@ -696,3 +711,119 @@ export const wikiApi = {
     return res.page;
   },
 };
+
+// ---------------------------------------------------------------------------
+// Skill Context Subscriptions, Live Pull & Bounded Approval Agent (ADR-010)
+// ---------------------------------------------------------------------------
+
+export const skillsApi = {
+  listSkills(auth: AuthContextState): Promise<{ skills: SkillSummaryDTO[]; total: number }> {
+    return requestJson<{ skills: SkillSummaryDTO[]; total: number }>("/api/v1/skills", auth);
+  },
+
+  getSkill(auth: AuthContextState, skillId: string): Promise<SkillDetailDTO> {
+    return requestJson<SkillDetailDTO>(`/api/v1/skills/${enc(skillId)}`, auth);
+  },
+
+  pullContext(
+    auth: AuthContextState,
+    skillId: string,
+    params: {
+      as_of?: string;
+      recorded_as_of?: string;
+      channel?: "dev" | "staging" | "production";
+      include_skill_md?: boolean;
+    } = {},
+  ): Promise<SkillContextPackDTO> {
+    return requestJson<SkillContextPackDTO>(
+      `/api/v1/skills/${enc(skillId)}/context${buildQuery(params)}`,
+      auth,
+    );
+  },
+
+  getChanges(
+    auth: AuthContextState,
+    skillId: string,
+    params: { since_cursor?: string; since_epoch?: number; limit?: number } = {},
+  ): Promise<SkillChangesFeedDTO> {
+    return requestJson<SkillChangesFeedDTO>(
+      `/api/v1/skills/${enc(skillId)}/changes${buildQuery(params)}`,
+      auth,
+    );
+  },
+
+  subscribe(
+    auth: AuthContextState,
+    skillId: string,
+    payload: SkillSubscriptionInputDTO,
+    source: "ui" | "skill" | "api" = "ui",
+  ): Promise<SkillMutationResponseDTO> {
+    return requestJson<SkillMutationResponseDTO>(
+      `/api/v1/skills/${enc(skillId)}/subscriptions`,
+      auth,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        extraHeaders: { "X-Change-Source": source },
+        allow202: true,
+      },
+    );
+  },
+
+  unsubscribe(
+    auth: AuthContextState,
+    skillId: string,
+    subscriptionId: string,
+    rationale = "",
+    source: "ui" | "skill" | "api" = "ui",
+  ): Promise<SkillMutationResponseDTO> {
+    return requestJson<SkillMutationResponseDTO>(
+      `/api/v1/skills/${enc(skillId)}/subscriptions/${enc(subscriptionId)}${buildQuery({ rationale })}`,
+      auth,
+      {
+        method: "DELETE",
+        extraHeaders: { "X-Change-Source": source },
+        allow202: true,
+      },
+    );
+  },
+
+  listProposals(
+    auth: AuthContextState,
+    skillId?: string,
+  ): Promise<{ proposals: SkillSubscriptionProposalDTO[]; total: number }> {
+    return requestJson<{ proposals: SkillSubscriptionProposalDTO[]; total: number }>(
+      `/api/v1/skills/proposals${buildQuery({ skill_id: skillId })}`,
+      auth,
+    );
+  },
+
+  getApprovalAgent(auth: AuthContextState): Promise<ApprovalAgentStatusDTO> {
+    return requestJson<ApprovalAgentStatusDTO>("/api/v1/skills/approval-agent", auth);
+  },
+
+  runApprovalAgent(
+    auth: AuthContextState,
+    payload: { dry_run?: boolean; reset_cursor?: boolean; include_open_backlog?: boolean } = {},
+  ): Promise<ApprovalAgentRunResultDTO> {
+    return requestJson<ApprovalAgentRunResultDTO>("/api/v1/skills/approval-agent/run", auth, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateApprovalAgentBounds(
+    auth: AuthContextState,
+    patch: Partial<ApprovalAgentBoundsDTO>,
+  ): Promise<{ bounds: ApprovalAgentBoundsDTO; agent_id: string }> {
+    return requestJson<{ bounds: ApprovalAgentBoundsDTO; agent_id: string }>(
+      "/api/v1/skills/approval-agent/bounds",
+      auth,
+      {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      },
+    );
+  },
+};
+

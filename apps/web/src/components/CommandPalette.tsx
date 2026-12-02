@@ -139,6 +139,17 @@ export function CommandPalette({
         },
       },
       {
+        id: "cmd-skills",
+        kind: "view",
+        label: "Skills",
+        subtitle: "Context Subscriptions, Pinning & Approval Agent",
+        badge: "View",
+        run: () => {
+          onNavigateView("skills");
+          onClose();
+        },
+      },
+      {
         id: "cmd-memory",
         kind: "view",
         label: "My Context",

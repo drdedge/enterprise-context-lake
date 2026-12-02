@@ -18,7 +18,7 @@ import json
 import os
 import re
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -176,6 +176,7 @@ class ChangeSet(BaseModel):
     approval: Literal["auto", "review"] = "review"
     rule_ids: list[str] = Field(default_factory=list)
     approvers: list[str] = Field(default_factory=list)
+    delegated_approver_groups: list[str] = Field(default_factory=list)
     min_approvals: int = 0
     allow_self_approval: bool = False
     items: list[ChangeItem] = Field(default_factory=list)
@@ -240,6 +241,7 @@ class ApprovalRule(BaseModel):
     match: RuleMatch = Field(default_factory=RuleMatch)
     approval: Literal["auto", "review"] = "review"
     approvers: list[str] = Field(default_factory=lambda: ["steward"])
+    delegated_approver_groups: list[str] = Field(default_factory=list)
     min_approvals: int = 1
     allow_self_approval: bool = False
 
@@ -321,24 +323,29 @@ class Decision:
     approvers: list[str]
     min_approvals: int
     allow_self_approval: bool
+    delegated_approver_groups: list[str] = field(default_factory=list)
 
 
 def combine_decisions(rules: list[ApprovalRule]) -> Decision:
     """A change set needs the strictest outcome of its items."""
     review = [r for r in rules if r.approval == "review"]
     if not review:
-        return Decision("auto", [r.id for r in rules], [], 0, False)
+        return Decision("auto", [r.id for r in rules], [], 0, False, [])
     approvers: list[str] = []
     for r in review:
         for a in r.approvers:
             if a not in approvers:
                 approvers.append(a)
+    # Fail-closed intersection: delegated groups apply ONLY when EVERY review item explicitly opts in
+    delegated_sets = [set(r.delegated_approver_groups) for r in review]
+    delegated = sorted(set.intersection(*delegated_sets)) if delegated_sets else []
     return Decision(
         approval="review",
         rule_ids=list(dict.fromkeys(r.id for r in rules)),
         approvers=approvers,
         min_approvals=max(max(r.min_approvals for r in review), 1),
         allow_self_approval=all(r.allow_self_approval for r in review),
+        delegated_approver_groups=delegated,
     )
 
 
@@ -347,7 +354,14 @@ def approver_kinds_covered(principal: Principal, cs: ChangeSet) -> list[str]:
     covered: list[str] = []
     for kind in cs.approvers:
         if kind == "steward":
-            if cs.items and all(principal.groups.intersection(i.steward_groups) for i in cs.items):
+            is_item_steward = bool(
+                cs.items and all(principal.groups.intersection(i.steward_groups) for i in cs.items)
+            )
+            is_delegated = bool(
+                cs.delegated_approver_groups
+                and principal.groups.intersection(cs.delegated_approver_groups)
+            )
+            if is_item_steward or is_delegated:
                 covered.append(kind)
         elif kind.startswith("group:") and kind.split(":", 1)[1] in principal.groups:
             covered.append(kind)

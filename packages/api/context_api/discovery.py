@@ -28,7 +28,7 @@ def render_llms_txt(skills: list[KnowledgeItem]) -> str:
         "- `GET /healthz` / `GET /api/v1/health`: health, `data_epoch`, `policy_epoch`, active hexagonal adapters",
         "- `GET/PUT /api/v1/config/adapters`: runtime hot-swap across `store`, `retrieval`, and `llm_mode`",
         "- `POST /api/v1/context/bundle` & `GET /api/v1/context/resolve`: two-channel stratified context bundle (`facts`, `directives`, `conflicts`, `memories`, immutable `ContextAssemblyReceipt`)",
-        "- `GET /api/v1/skills`, `GET /api/v1/skills/{skill_id}/context`, `GET /api/v1/skills/{skill_id}/changes`, `GET/POST/DELETE /api/v1/skills/{skill_id}/subscriptions`, `POST /api/v1/skills/{skill_id}/push`: skill context pinning, one-call subscribed pull, opaque-cursor change polling, and governed push (ADR-010)",
+        "- `GET /api/v1/skills`, `GET /api/v1/skills/{skill_id}/context`, `GET /api/v1/skills/{skill_id}/changes`, `GET/POST/DELETE /api/v1/skills/{skill_id}/subscriptions`, `POST /api/v1/skills/{skill_id}/push`, `GET /api/v1/skills/proposals`, `GET /api/v1/skills/approval-agent`, `POST /api/v1/skills/approval-agent/run`: skill context pinning, one-call subscribed pull, governed push, and bounded approval agent (ADR-010)",
         "- `GET /api/v1/events/catalog` & `POST /api/v1/events/poll`: SEP-3415-aligned canonical event catalog (`lake.skill_context.changed`, `lake.proposal.created`, `lake.conflict.opened`) and ACL-filtered pointer-only cursor polling",
         "- `GET /api/v1/entities` & `GET /api/v1/entities/{id_or_key}`: canonical four-plane entities (supports `Accept: text/markdown`)",
         "- `GET /api/v1/search`: zero-leakage lexical + alias + facet search",

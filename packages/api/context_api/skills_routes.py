@@ -8,8 +8,12 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from context_agents.subscription_approver import (
+    BoundedSubscriptionApprovalAgent,
+    SubscriptionApprovalBoundsPatch,
+)
 from context_core.events import describe_event_catalog
-from context_core.exceptions import NotFoundError
+from context_core.exceptions import AuthorizationError, NotFoundError
 from context_core.models import Principal, SkillSubscriptionInput
 from context_core.skill_context import SkillContextService, SkillPushInput
 
@@ -24,11 +28,34 @@ def _skill_service(request: Request) -> SkillContextService:
     return ctx.skills
 
 
+def _approval_agent(request: Request) -> BoundedSubscriptionApprovalAgent:
+    ctx = _get_ctx(request)
+    return ctx.subscription_approver
+
+
+def _require_steward(principal: Principal) -> None:
+    if principal.revoked:
+        raise AuthorizationError("Principal is revoked")
+    if not (
+        principal.groups.intersection({"fund-stewards", "compliance-oversight"})
+        or principal.roles.intersection({"fund_steward", "compliance_reviewer", "managing_director"})
+    ):
+        raise AuthorizationError("Steward role is required to operate or configure the approval agent")
+
+
 def _change_source(request: Request, default: str = "api") -> str:
     src = (request.headers.get("x-change-source") or "").strip().lower()
     if src in ("ui", "api", "harness", "agent", "skill", "upload", "import"):
         return src
     return default
+
+
+class ApprovalAgentRunBody(BaseModel):
+    """Parameters for triggering a bounded approval sweep."""
+
+    dry_run: bool = False
+    reset_cursor: bool = False
+    include_open_backlog: bool = True
 
 
 @router.get("")
@@ -55,6 +82,79 @@ async def list_skills(
             }
         )
     return {"skills": out, "total": len(out)}
+
+
+@router.get("/proposals")
+async def list_all_skill_subscription_proposals(
+    request: Request,
+    skill_id: str | None = Query(default=None),
+    principal: Principal = Depends(_current_principal),
+) -> dict[str, Any]:
+    """List all pending `skill_subscription` change-set proposals visible to the caller."""
+    ctx = _get_ctx(request)
+    vc = getattr(ctx.registry, "versions", None)
+    if vc is None:
+        return {"proposals": [], "total": 0}
+    raw_list = vc.list_visible(principal, statuses=["proposed"], include_implicit=False, limit=200)
+    out: list[dict[str, Any]] = []
+    for cs in raw_list:
+        sub_items = [it for it in cs.items if it.record_type == "skill_subscription"]
+        if not sub_items:
+            continue
+        first_rec = sub_items[0].after or sub_items[0].before or sub_items[0].payload or {}
+        rec_skill = str(first_rec.get("skill_id") or "")
+        if skill_id and rec_skill.lower() != skill_id.strip().lower():
+            continue
+        view = vc.view(cs, principal)
+        view["skill_id"] = rec_skill or None
+        view["target_type"] = first_rec.get("target_type")
+        view["target_id"] = first_rec.get("target_id")
+        view["op"] = sub_items[0].op
+        view["wall_side"] = sub_items[0].wall_side_after or sub_items[0].wall_side_before or first_rec.get("wall_side")
+        out.append(view)
+    return {"proposals": out, "total": len(out)}
+
+
+@router.get("/approval-agent")
+async def get_approval_agent_status(
+    request: Request,
+    principal: Principal = Depends(_current_principal),
+) -> dict[str, Any]:
+    """Inspect Bounded Subscription Approval Agent identity, policy bounds, cursor, and recent decisions."""
+    del principal
+    return _approval_agent(request).status()
+
+
+@router.post("/approval-agent/run")
+async def run_approval_agent_sweep(
+    body: ApprovalAgentRunBody,
+    request: Request,
+    principal: Principal = Depends(_current_principal),
+) -> dict[str, Any]:
+    """Run a bounded approval sweep over `lake.proposal.created` (`record_types=['skill_subscription']`)."""
+    _require_steward(principal)
+    agent = _approval_agent(request)
+    res = await agent.run_once(
+        dry_run=body.dry_run,
+        reset_cursor=body.reset_cursor,
+        include_open_backlog=body.include_open_backlog,
+    )
+    if res.get("approved", 0) > 0:
+        _get_ctx(request).bundle_cache.clear()
+    return res
+
+
+@router.put("/approval-agent/bounds")
+async def update_approval_agent_bounds(
+    body: SubscriptionApprovalBoundsPatch,
+    request: Request,
+    principal: Principal = Depends(_current_principal),
+) -> dict[str, Any]:
+    """Update bounded policy thresholds (public_side-only barrier remains strictly enforced)."""
+    _require_steward(principal)
+    agent = _approval_agent(request)
+    updated = agent.update_bounds(body)
+    return {"bounds": updated.model_dump(mode="json"), "agent_id": agent.principal.user_id}
 
 
 @router.get("/{skill_id}")

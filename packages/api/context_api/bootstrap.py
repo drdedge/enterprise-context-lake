@@ -18,6 +18,7 @@ from context_core.registry import AdapterRegistry, LlmMode
 from context_core.seeder import seed_store_from_fixtures
 from context_core.skill_context import SkillContextService
 from context_core.wiki import WikiService
+from context_agents.subscription_approver import BoundedSubscriptionApprovalAgent
 from context_agents.wiki_narrators import narrators_from_env
 from context_mcp.runtime import LakeRuntime
 
@@ -78,6 +79,7 @@ class AppRuntimeContext:
     mcp_runtime: LakeRuntime
     wiki: Any = None
     skills: Any = None
+    subscription_approver: Any = None
     bundle_cache: TTLCache[Any, Any] = field(default_factory=lambda: TTLCache(maxsize=256, ttl=300.0))
     seed_fixtures: bool = True
     compile_initial_snapshots: bool = True
@@ -266,6 +268,12 @@ def build_runtime_context_sync(
 
     skills.register_notify_hook(_on_skill_sse)
 
+    subscription_approver = BoundedSubscriptionApprovalAgent(
+        get_skills=lambda: skills,
+        get_versions=lambda: getattr(registry, "versions", None),
+    )
+    skills.register_event_hook(subscription_approver.on_lake_event)
+
     mcp_runtime = LakeRuntime(
         get_store=lambda: registry.store,
         get_retrieval=lambda: registry.retrieval,
@@ -277,6 +285,7 @@ def build_runtime_context_sync(
         extra={
             "wiki": wiki,
             "skills": skills,
+            "subscription_approver": subscription_approver,
             "versions": lambda: getattr(registry, "versions", None),
             "event_log": lambda: getattr(registry, "event_log", None),
         },
@@ -292,6 +301,7 @@ def build_runtime_context_sync(
         mcp_runtime=mcp_runtime,
         wiki=wiki,
         skills=skills,
+        subscription_approver=subscription_approver,
         seed_fixtures=seed_fixtures,
         compile_initial_snapshots=compile_initial_snapshots,
         _temp_dir=temp_dir_obj,

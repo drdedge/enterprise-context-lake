@@ -1,7 +1,7 @@
 export type WallSide = "public_side" | "private_side" | "above_the_wall";
 export type ActorMode = "obo" | "service";
 export type ChannelMode = "direct" | "shared";
-export type ViewKey = "home" | "table" | "graph" | "memory";
+export type ViewKey = "home" | "table" | "graph" | "skills" | "memory";
 
 export type GraphLens =
   | "topic"
@@ -734,3 +734,239 @@ export interface WikiPageDTO {
   narration_cached: boolean;
   generated_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Skill Context Subscriptions, Live Pull & Bounded Approval Agent (ADR-010)
+// ---------------------------------------------------------------------------
+
+export type SubscriptionTargetType =
+  | "entity"
+  | "knowledge_item"
+  | "topic"
+  | "wiki_page"
+  | "claim_slice";
+
+export type SubscriptionPinMode = "live" | "pinned";
+
+export interface SkillResourceUrisDTO {
+  skill_md: string;
+  context: string;
+}
+
+export interface SkillSummaryDTO {
+  skill_id: string;
+  display_name: string;
+  description: string;
+  wall_side: WallSide;
+  include_tools: string[];
+  subscription_count: number;
+  pending_proposal_count: number;
+  resource_uris: SkillResourceUrisDTO;
+}
+
+export interface SkillSubscriptionDTO {
+  subscription_id: string;
+  skill_id: string;
+  target_type: SubscriptionTargetType;
+  target_id: string;
+  label: string;
+  context_purpose?: string | null;
+  predicates: string[];
+  section_ids: string[];
+  facets: Record<string, unknown>;
+  include_subtopics: boolean;
+  pin_mode: SubscriptionPinMode;
+  channel?: string | null;
+  pinned_release?: number | null;
+  pinned_version_no?: number | null;
+  priority: number;
+  active: boolean;
+  wall_side: WallSide;
+  read_acl_groups: string[];
+  write_acl_groups: string[];
+  requested_by?: string | null;
+  rationale: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SkillSubscriptionInputDTO {
+  subscription_id?: string;
+  target_type: SubscriptionTargetType;
+  target_id: string;
+  label?: string;
+  context_purpose?: string | null;
+  predicates?: string[];
+  section_ids?: string[];
+  include_subtopics?: boolean;
+  pin_mode?: SubscriptionPinMode;
+  channel?: string | null;
+  priority?: number;
+  rationale: string;
+}
+
+export interface SkillSubscriptionProposalDTO extends ChangeSetDTO {
+  skill_id?: string | null;
+  target_type?: string | null;
+  target_id?: string | null;
+  op?: string | null;
+  wall_side?: WallSide | null;
+}
+
+export interface SkillDetailDTO {
+  skill_id: string;
+  display_name: string;
+  description: string;
+  wall_side: WallSide;
+  include_tools: string[];
+  body_markdown: string;
+  metadata: Record<string, unknown>;
+  resource_uris: SkillResourceUrisDTO;
+  subscriptions: SkillSubscriptionDTO[];
+  pending_proposals: SkillSubscriptionProposalDTO[];
+}
+
+export interface SkillMutationResponseDTO {
+  status: string;
+  pending_approval: boolean;
+  change_id: string | null;
+  approval: string;
+  rule_ids: string[];
+  approvers: string[];
+  subscription?: SkillSubscriptionDTO;
+  subscription_id?: string;
+  scope_summary?: Record<string, unknown>;
+}
+
+export interface SkillContextItemDTO {
+  subscription_id: string;
+  target_type: SubscriptionTargetType;
+  target_id: string;
+  label: string;
+  priority: number;
+  pin?: {
+    pin_mode: SubscriptionPinMode;
+    drifted?: boolean;
+    pinned_version_no?: number | null;
+    latest_version_no?: number | null;
+    channel?: string | null;
+  };
+  markdown: string;
+  content_sha256: string;
+  claims?: ClaimDTO[];
+  conflicts?: ConflictSetDTO[];
+  sections?: Array<{ section_id?: string; id?: string; title: string; markdown?: string }>;
+}
+
+export interface SkillContextPackDTO {
+  skill_id: string;
+  display_name: string;
+  description: string;
+  include_tools: string[];
+  skill_md: string | null;
+  resource_uris: SkillResourceUrisDTO;
+  changed: boolean;
+  since_epoch: number | null;
+  data_epoch: number;
+  policy_epoch: number;
+  cursor: string;
+  items: SkillContextItemDTO[];
+  item_count: number;
+  conflict_count: number;
+  markdown: string;
+  content_sha256: string;
+  receipt_id: string;
+  receipt: {
+    receipt_id: string;
+    receipt_sha256: string;
+    data_epoch: number;
+    policy_epoch: number;
+  };
+}
+
+export interface SkillChangeEventDTO {
+  eventId: string;
+  event_id: string;
+  name: string;
+  cursor: string;
+  timestamp: string;
+  skill_id: string;
+  change_kind: string;
+  target_type: string;
+  target_id: string;
+  data_epoch: number;
+  resource_uris: string[];
+}
+
+export interface SkillChangesFeedDTO {
+  skill_id: string;
+  cursor: string;
+  truncated: boolean;
+  next_poll_ms: number;
+  events: SkillChangeEventDTO[];
+  count: number;
+  data_epoch: number;
+  policy_epoch: number;
+}
+
+export interface ApprovalAgentBoundsDTO {
+  allowed_wall_sides: WallSide[];
+  require_within_skill_wall: boolean;
+  allowed_ops: Array<"upsert" | "delete">;
+  allowed_target_types: SubscriptionTargetType[];
+  disallow_wildcard_targets: boolean;
+  allowed_read_acl_groups: string[];
+  max_active_subscriptions_per_skill: number;
+  max_items_per_change_set: number;
+  require_non_empty_rationale: boolean;
+  allowed_sources: string[];
+  auto_approve_on_event: boolean;
+}
+
+export interface ApprovalAgentBoundCheckDTO {
+  rule: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ApprovalAgentDecisionDTO {
+  decision_id: string;
+  change_id: string;
+  skill_id: string | null;
+  target_type: string | null;
+  target_id: string | null;
+  op: string | null;
+  wall_side: string | null;
+  decision: "approved" | "escalated" | "dry_run_would_approve" | "skipped";
+  summary: string;
+  checks: ApprovalAgentBoundCheckDTO[];
+  decided_at: string;
+  dry_run: boolean;
+  event_id: string | null;
+}
+
+export interface ApprovalAgentStatusDTO {
+  agent_id: string;
+  display_name: string;
+  wall_side: WallSide;
+  groups: string[];
+  cursor: string | null;
+  bounds: ApprovalAgentBoundsDTO;
+  recent_decisions: ApprovalAgentDecisionDTO[];
+  decision_count: number;
+}
+
+export interface ApprovalAgentRunResultDTO {
+  agent_id: string;
+  dry_run: boolean;
+  events_polled: number;
+  truncated: boolean;
+  cursor: string;
+  evaluated: number;
+  approved: number;
+  would_approve: number;
+  escalated: number;
+  skipped: number;
+  decisions: ApprovalAgentDecisionDTO[];
+}
+
