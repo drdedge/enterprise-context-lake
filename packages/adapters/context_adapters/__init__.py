@@ -16,6 +16,7 @@ from context_adapters.policy import (
     validate_no_ssrf,
     wall_allows,
 )
+from context_adapters.event_log import SqliteEventLog, event_log_path_for
 from context_adapters.retrieval import FacetGraphRetriever, LexicalManifestRetriever
 from context_adapters.sqlite_store import SqliteBitemporalStore
 from context_adapters.version_ledger import SqliteVersionLedger, ledger_path_for
@@ -34,17 +35,20 @@ def create_default_registry(
     llm_mode: LlmMode = "auto",
     policy: PolicyEngine | None = None,
     ledger_path: str | Path | None = None,
+    event_log_path: str | Path | None = None,
 ) -> AdapterRegistry:
     """Create a ready-to-use AdapterRegistry wiring both StorePort and both RetrievalPort adapters.
 
     Both stores are wrapped in a VersionedStore sharing one version ledger (ADR-007), so every write
     is recorded in history whichever store is active. The change-set service is exposed as
-    ``registry.versions`` and the ledger as ``registry.ledger``.
+    ``registry.versions``, the ledger as ``registry.ledger``, and the durable SEP-3415-aligned
+    event log as ``registry.event_log``.
     """
     from context_core.change_service import ChangeSetService
 
     pol = policy or PolicyEngine()
     ledger = SqliteVersionLedger(ledger_path or ledger_path_for(sqlite_path))
+    event_log = SqliteEventLog(event_log_path or event_log_path_for(sqlite_path))
     sqlite_store = VersionedStore(
         SqliteBitemporalStore(db_path=sqlite_path, policy=pol, repo_root=repo_root), ledger
     )
@@ -70,6 +74,7 @@ def create_default_registry(
         llm_mode=llm_mode,
     )
     registry.ledger = ledger  # type: ignore[attr-defined]
+    registry.event_log = event_log  # type: ignore[attr-defined]
     registry.versions = ChangeSetService(get_store=lambda: registry.store, ledger=ledger, policy=pol)  # type: ignore[attr-defined]
     # Existing write endpoints go through the approval rules too (auto writes straight through).
     for vs in (sqlite_store, okf_store):
@@ -93,5 +98,7 @@ __all__ = [
     "wall_allows",
     "create_default_registry",
     "SqliteVersionLedger",
+    "SqliteEventLog",
+    "event_log_path_for",
     "VersionedStore",
 ]

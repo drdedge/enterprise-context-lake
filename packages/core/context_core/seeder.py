@@ -20,6 +20,7 @@ from context_core.models import (
     MemoryRecord,
     Position,
     SkillBinding,
+    SkillSubscription,
     Topic,
     TopicAttachment,
     WallSide,
@@ -69,6 +70,9 @@ def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
     positions = [Position.model_validate(raw) for raw in oms.get("positions", [])]
     coverages = [Coverage.model_validate(raw) for raw in oms.get("coverages", [])]
     skill_bindings = [SkillBinding.model_validate(raw) for raw in ops.get("skill_bindings", [])]
+    skill_subscriptions = [
+        SkillSubscription.model_validate(raw) for raw in ops.get("skill_subscriptions", [])
+    ]
     topics = [Topic.model_validate(raw) for raw in ops.get("topics", [])]
     topic_attachments = [
         TopicAttachment.model_validate(raw) for raw in ops.get("topic_attachments", [])
@@ -164,6 +168,7 @@ def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
         "positions": positions,
         "coverages": coverages,
         "skill_bindings": skill_bindings,
+        "skill_subscriptions": skill_subscriptions,
         "topics": topics,
         "topic_attachments": topic_attachments,
         "claims": claims,
@@ -199,6 +204,8 @@ async def seed_store_from_fixtures(
             await store.upsert_coverage(cov)
         for sb in bundle["skill_bindings"]:
             await store.upsert_skill_binding(sb)
+        for sub in bundle["skill_subscriptions"]:
+            await store.upsert_skill_subscription(sub)
         for t in bundle["topics"]:
             await store.upsert_topic(t)
         for att in bundle["topic_attachments"]:
@@ -227,6 +234,7 @@ async def seed_store_from_fixtures(
         "positions": len(bundle["positions"]),
         "coverages": len(bundle["coverages"]),
         "skill_bindings": len(bundle["skill_bindings"]),
+        "skill_subscriptions": len(bundle["skill_subscriptions"]),
         "topics": len(bundle["topics"]),
         "topic_attachments": len(bundle["topic_attachments"]),
         "claims": len(bundle["claims"]),

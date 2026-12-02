@@ -74,6 +74,7 @@ from context_core.models import (
     Principal,
     Provenance,
     SkillBinding,
+    SkillSubscription,
     StalenessReport,
     Topic,
     TopicAttachment,
@@ -214,6 +215,34 @@ t_skill_bindings = Table(
     Column("read_mode", String(64), nullable=False),
     Column("required_predicates_json", Text, nullable=False),
     Column("active", Boolean, nullable=False),
+)
+
+t_skill_subscriptions = Table(
+    "skill_subscriptions",
+    metadata,
+    Column("subscription_id", String(128), primary_key=True),
+    Column("skill_id", String(128), nullable=False, index=True),
+    Column("target_type", String(64), nullable=False, index=True),
+    Column("target_id", String(256), nullable=False, index=True),
+    Column("label", String(256), nullable=False),
+    Column("context_purpose", String(128), nullable=True),
+    Column("predicates_json", Text, nullable=False),
+    Column("section_ids_json", Text, nullable=False),
+    Column("facets_json", Text, nullable=False),
+    Column("include_subtopics", Boolean, nullable=False),
+    Column("pin_mode", String(32), nullable=False),
+    Column("channel", String(32), nullable=True),
+    Column("pinned_release", Integer, nullable=True),
+    Column("pinned_version_no", Integer, nullable=True),
+    Column("priority", Integer, nullable=False),
+    Column("active", Boolean, nullable=False, index=True),
+    Column("wall_side", String(32), nullable=False, index=True),
+    Column("read_acl_groups_json", Text, nullable=False),
+    Column("write_acl_groups_json", Text, nullable=False),
+    Column("requested_by", String(128), nullable=False),
+    Column("rationale", Text, nullable=False),
+    Column("created_at", String(64), nullable=False),
+    Column("updated_at", String(64), nullable=False),
 )
 
 t_claims = Table(
@@ -1145,6 +1174,62 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
         )
 
     @staticmethod
+    def _row_to_skill_subscription(row: Any) -> SkillSubscription:
+        return SkillSubscription(
+            subscription_id=row.subscription_id,
+            skill_id=row.skill_id,
+            target_type=row.target_type,
+            target_id=row.target_id,
+            label=row.label,
+            context_purpose=row.context_purpose,
+            predicates=json.loads(row.predicates_json),
+            section_ids=json.loads(row.section_ids_json),
+            facets=json.loads(row.facets_json),
+            include_subtopics=bool(row.include_subtopics),
+            pin_mode=row.pin_mode,
+            channel=row.channel,
+            pinned_release=row.pinned_release,
+            pinned_version_no=row.pinned_version_no,
+            priority=int(row.priority),
+            active=bool(row.active),
+            wall_side=WallSide(row.wall_side),
+            read_acl_groups=json.loads(row.read_acl_groups_json),
+            write_acl_groups=json.loads(row.write_acl_groups_json),
+            requested_by=row.requested_by,
+            rationale=row.rationale,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+
+    @staticmethod
+    def _skill_subscription_row(sub: SkillSubscription) -> dict[str, Any]:
+        return dict(
+            subscription_id=sub.subscription_id,
+            skill_id=sub.skill_id,
+            target_type=sub.target_type,
+            target_id=sub.target_id,
+            label=sub.label,
+            context_purpose=sub.context_purpose,
+            predicates_json=json.dumps(sub.predicates),
+            section_ids_json=json.dumps(sub.section_ids),
+            facets_json=json.dumps(sub.facets),
+            include_subtopics=sub.include_subtopics,
+            pin_mode=sub.pin_mode,
+            channel=sub.channel,
+            pinned_release=sub.pinned_release,
+            pinned_version_no=sub.pinned_version_no,
+            priority=sub.priority,
+            active=sub.active,
+            wall_side=sub.wall_side.value,
+            read_acl_groups_json=json.dumps(sub.read_acl_groups),
+            write_acl_groups_json=json.dumps(sub.write_acl_groups),
+            requested_by=sub.requested_by,
+            rationale=sub.rationale,
+            created_at=format_utc(sub.created_at),
+            updated_at=format_utc(sub.updated_at),
+        )
+
+    @staticmethod
     def _row_to_claim(row: Any) -> Claim:
         return Claim(
             claim_id=row.claim_id,
@@ -1700,6 +1785,111 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                 stmt = stmt.where(t_skill_bindings.c.target_entity_id == target_entity_id)
             rows = (await conn.execute(stmt)).fetchall()
         return [self._row_to_skill_binding(r) for r in rows]
+
+    async def upsert_skill_subscription(self, subscription: SkillSubscription) -> SkillSubscription:
+        await self._ensure_init()
+        async with self._write_lock:
+            async with self._engine.begin() as conn:
+                await conn.execute(
+                    delete(t_skill_subscriptions).where(
+                        t_skill_subscriptions.c.subscription_id == subscription.subscription_id
+                    )
+                )
+                await conn.execute(
+                    t_skill_subscriptions.insert().values(**self._skill_subscription_row(subscription))
+                )
+                await self._bump_data_epoch_conn(
+                    conn,
+                    reason=f"upsert_skill_subscription:{subscription.subscription_id}",
+                    actor=subscription.requested_by or "system",
+                )
+        return subscription
+
+    async def get_skill_subscription_raw(self, subscription_id: str) -> SkillSubscription | None:
+        await self._ensure_init()
+        async with self._engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(t_skill_subscriptions).where(
+                        t_skill_subscriptions.c.subscription_id == subscription_id
+                    )
+                )
+            ).first()
+        return self._row_to_skill_subscription(row) if row is not None else None
+
+    async def get_skill_subscription(
+        self, subscription_id: str, *, principal: Principal
+    ) -> SkillSubscription | None:
+        await self._ensure_init()
+        eff = await self._effective_principal(principal)
+        if eff.revoked:
+            return None
+        sub = await self.get_skill_subscription_raw(subscription_id)
+        if sub is None:
+            return None
+        if not self.policy.can_read_record(
+            eff, wall_side=sub.wall_side, read_acl_groups=sub.read_acl_groups
+        ):
+            return None
+        return sub
+
+    async def list_skill_subscriptions(
+        self,
+        *,
+        principal: Principal | None = None,
+        skill_id: str | None = None,
+        target_type: str | None = None,
+        target_id: str | None = None,
+        active_only: bool = True,
+    ) -> list[SkillSubscription]:
+        await self._ensure_init()
+        eff = await self._effective_principal(principal) if principal is not None else None
+        if eff is not None and eff.revoked:
+            return []
+        norm_skill = skill_id.strip().lower().removeprefix("skill:") if skill_id else None
+        async with self._engine.connect() as conn:
+            stmt = select(t_skill_subscriptions)
+            if norm_skill:
+                stmt = stmt.where(t_skill_subscriptions.c.skill_id == norm_skill)
+            if target_type:
+                stmt = stmt.where(t_skill_subscriptions.c.target_type == target_type)
+            if target_id:
+                stmt = stmt.where(t_skill_subscriptions.c.target_id == target_id)
+            if active_only:
+                stmt = stmt.where(t_skill_subscriptions.c.active == True)  # noqa: E712
+            stmt = stmt.order_by(
+                t_skill_subscriptions.c.priority.asc(),
+                t_skill_subscriptions.c.subscription_id.asc(),
+            )
+            rows = (await conn.execute(stmt)).fetchall()
+        out = [self._row_to_skill_subscription(r) for r in rows]
+        if eff is not None:
+            out = [
+                sub
+                for sub in out
+                if self.policy.can_read_record(
+                    eff, wall_side=sub.wall_side, read_acl_groups=sub.read_acl_groups
+                )
+            ]
+        return out
+
+    async def delete_skill_subscription(self, subscription_id: str) -> bool:
+        await self._ensure_init()
+        async with self._write_lock:
+            async with self._engine.begin() as conn:
+                res = await conn.execute(
+                    delete(t_skill_subscriptions).where(
+                        t_skill_subscriptions.c.subscription_id == subscription_id
+                    )
+                )
+                deleted = (res.rowcount or 0) > 0
+                if deleted:
+                    await self._bump_data_epoch_conn(
+                        conn,
+                        reason=f"delete_skill_subscription:{subscription_id}",
+                        actor="system",
+                    )
+        return deleted
 
     # ------------------------------------------------------------------
     # Plane 2: Bitemporal Claims & N-Way Conflicts
@@ -2968,6 +3158,10 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                 skill_bindings = [
                     self._row_to_skill_binding(r) for r in (await conn.execute(select(t_skill_bindings))).fetchall()
                 ]
+                skill_subscriptions = [
+                    self._row_to_skill_subscription(r)
+                    for r in (await conn.execute(select(t_skill_subscriptions))).fetchall()
+                ]
                 claims = [self._row_to_claim(r) for r in (await conn.execute(select(t_claims))).fetchall()]
                 cs_rows = (await conn.execute(select(t_conflict_sets))).fetchall()
                 m_rows = (await conn.execute(select(t_conflict_set_members))).fetchall()
@@ -3032,6 +3226,7 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
             "positions": positions,
             "coverages": coverages,
             "skill_bindings": skill_bindings,
+            "skill_subscriptions": skill_subscriptions,
             "claims": claims,
             "conflict_sets": conflict_sets,
             "topics": topics,
@@ -3060,6 +3255,7 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                     t_curator_patches,
                     t_personal_memories,
                     t_personal_watchlists,
+                    t_skill_subscriptions,
                     t_skill_bindings,
                     t_coverages,
                     t_positions,
@@ -3078,7 +3274,14 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                 # Entities, claims, conflict sets and topics were written with delete+insert helpers,
                 # so a repeated id keeps the last record. Every other table was a plain INSERT, so a
                 # repeated id still fails the whole import with IntegrityError (rows are kept apart).
-                last_wins = {t_entities, t_claims, t_conflict_sets, t_conflict_set_members, t_topics}
+                last_wins = {
+                    t_entities,
+                    t_claims,
+                    t_conflict_sets,
+                    t_conflict_set_members,
+                    t_topics,
+                    t_skill_subscriptions,
+                }
                 pending: dict[Any, dict[tuple[Any, ...], dict[str, Any]]] = {}
                 fts_rows: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -3171,6 +3374,8 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                         required_predicates_json=json.dumps(sb.required_predicates),
                         active=sb.active,
                     )
+                for sub in state.get("skill_subscriptions", []):
+                    _add(t_skill_subscriptions, **self._skill_subscription_row(sub))
                 for c in state.get("claims", []):
                     acl_id = await self._acl_set_id_conn(conn, c.acl.wall_side, c.acl.read_acl_groups, acl_memo)
                     _add(t_claims, **self._claim_row(c, acl_id))

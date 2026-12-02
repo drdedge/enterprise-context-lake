@@ -36,6 +36,13 @@ from context_mcp.security import (
     sanitize_error_message,
     truncate_output_payload,
 )
+from context_mcp.skill_tools import (
+    tool_list_skill_subscriptions,
+    tool_pull_skill_context,
+    tool_skill_push,
+    tool_subscribe_skill_context,
+    tool_unsubscribe_skill_context,
+)
 
 SANDBOX_RUNNER_PATH = Path(__file__).resolve().parent / "sandbox_runner.mjs"
 DEFAULT_TIMEOUT_MS = 3000
@@ -121,6 +128,58 @@ SDK_METHODS: list[dict[str, Any]] = [
         "requires_memory": False,
     },
     {
+        "name": "pullSkillContext",
+        "signature": (
+            "lake.pullSkillContext(skillIdOrOpts: string | { skill_id: string; since_epoch?: number; "
+            "channel?: 'dev'|'staging'|'production'; release?: number; as_of?: string; recorded_as_of?: string; "
+            "include_skill_md?: boolean }, opts?: object): Promise<SkillContextPack>"
+        ),
+        "description": "Pull all caller-authorized context subscribed or pinned to a skill (entities, knowledge chunks, topics, wiki sections, conflicts, receipt).",
+        "example": 'return await lake.pullSkillContext("cashflow-wire-reconciliation");',
+        "requires_memory": False,
+    },
+    {
+        "name": "listSkillSubscriptions",
+        "signature": (
+            "lake.listSkillSubscriptions(skillIdOrOpts: string | { skill_id: string; include_inactive?: boolean }): Promise<SkillSubscriptionsResult>"
+        ),
+        "description": "List active context subscriptions/pins and pending subscription proposals for a skill.",
+        "example": 'return await lake.listSkillSubscriptions("cashflow-wire-reconciliation");',
+        "requires_memory": False,
+    },
+    {
+        "name": "subscribeSkillContext",
+        "signature": (
+            "lake.subscribeSkillContext(opts: { skill_id: string; target_type: 'entity'|'knowledge_item'|'topic'|'wiki_page'|'claim_slice'; "
+            "target_id: string; label?: string; context_purpose?: string; predicates?: string[]; section_ids?: string[]; "
+            "facets?: object; pin_mode?: 'live'|'pinned'; channel?: 'dev'|'staging'|'production'; pinned_release?: number; "
+            "pinned_version_no?: number; priority?: number; rationale?: string }): Promise<SubscriptionProposalResult>"
+        ),
+        "description": "Pin/subscribe a context target to a skill (stewards auto-approve; skills/non-stewards create a governed proposal for approval).",
+        "example": 'return await lake.subscribeSkillContext({ skill_id: "crm-fund-mapping", target_type: "knowledge_item", target_id: "kf:dag-live-admin-nav", section_ids: ["live-query-contract"], rationale: "Need NAV contract" });',
+        "requires_memory": False,
+    },
+    {
+        "name": "unsubscribeSkillContext",
+        "signature": (
+            "lake.unsubscribeSkillContext(opts: { skill_id: string; subscription_id: string; rationale?: string }): Promise<SubscriptionProposalResult>"
+        ),
+        "description": "Remove or propose removing a context subscription from a skill.",
+        "example": 'return await lake.unsubscribeSkillContext({ skill_id: "crm-fund-mapping", subscription_id: "sub-crm-dual-role-policy" });',
+        "requires_memory": False,
+    },
+    {
+        "name": "skillPush",
+        "signature": (
+            "lake.skillPush(opts: { skill_id: string; title?: string; rationale?: string; run_id?: string; "
+            "claims?: Array<{ subject_canonical_key: string; predicate: string; object_value: string; epistemic_status?: string; rationale?: string }>; "
+            "knowledge_items?: Array<{ display_name: string; body_markdown: string; knowledge_kind?: string; slug?: string; topics?: string[] }> }): Promise<SkillPushResult>"
+        ),
+        "description": "Push observations, claims, or knowledge items from a skill run through ADR-007 approval rules.",
+        "example": 'return await lake.skillPush({ skill_id: "cashflow-wire-reconciliation", claims: [{ subject_canonical_key: "veh:alpha-credit-offshore-lp", predicate: "wire_note", object_value: "Verified Q1 instructions" }] });',
+        "requires_memory": False,
+    },
+    {
         "name": "flagKnowledgeGap",
         "signature": (
             "lake.flagKnowledgeGap(opts: { subject_key_or_topic: string; kind: 'gap'|'stale'|'wrong'|'observation'; "
@@ -164,6 +223,16 @@ _METHOD_ALIASES: dict[str, str] = {
     "lookup": "lookup",
     "resolveContext": "resolveContext",
     "resolve_context": "resolveContext",
+    "pullSkillContext": "pullSkillContext",
+    "pull_skill_context": "pullSkillContext",
+    "listSkillSubscriptions": "listSkillSubscriptions",
+    "list_skill_subscriptions": "listSkillSubscriptions",
+    "subscribeSkillContext": "subscribeSkillContext",
+    "subscribe_skill_context": "subscribeSkillContext",
+    "unsubscribeSkillContext": "unsubscribeSkillContext",
+    "unsubscribe_skill_context": "unsubscribeSkillContext",
+    "skillPush": "skillPush",
+    "skill_push": "skillPush",
     "flagKnowledgeGap": "flagKnowledgeGap",
     "flag_knowledge_gap": "flagKnowledgeGap",
     "proposeUpdate": "proposeUpdate",
@@ -367,6 +436,74 @@ async def _dispatch_host_rpc(
             as_of=kw.get("as_of"),
             recorded_as_of=kw.get("recorded_as_of"),
             snapshot_version=kw.get("snapshot_version"),
+        )
+    elif canonical == "pullSkillContext":
+        kw = _unpack_call_args(args, "skill_id")
+        res = await tool_pull_skill_context(
+            runtime,
+            principal,
+            skill_id=str(kw.get("skill_id") or ""),
+            since_epoch=kw.get("since_epoch"),
+            channel=kw.get("channel"),
+            release=kw.get("release"),
+            as_of=kw.get("as_of"),
+            recorded_as_of=kw.get("recorded_as_of"),
+            include_skill_md=bool(kw.get("include_skill_md", True)),
+        )
+    elif canonical == "listSkillSubscriptions":
+        kw = _unpack_call_args(args, "skill_id")
+        res = await tool_list_skill_subscriptions(
+            runtime,
+            principal,
+            skill_id=str(kw.get("skill_id") or ""),
+            include_inactive=bool(kw.get("include_inactive", False)),
+        )
+    elif canonical == "subscribeSkillContext":
+        kw = dict(args[0]) if (args and isinstance(args[0], dict)) else {}
+        res = await tool_subscribe_skill_context(
+            runtime,
+            principal,
+            skill_id=str(kw.get("skill_id") or ""),
+            target_type=str(kw.get("target_type") or ""),
+            target_id=str(kw.get("target_id") or ""),
+            label=str(kw.get("label") or ""),
+            context_purpose=kw.get("context_purpose"),
+            predicates=kw.get("predicates"),
+            section_ids=kw.get("section_ids"),
+            facets=kw.get("facets"),
+            include_subtopics=bool(kw.get("include_subtopics", True)),
+            pin_mode=str(kw.get("pin_mode") or "live"),
+            channel=kw.get("channel"),
+            pinned_release=kw.get("pinned_release"),
+            pinned_version_no=kw.get("pinned_version_no"),
+            priority=int(kw.get("priority", 100)),
+            rationale=str(kw.get("rationale") or ""),
+            subscription_id=kw.get("subscription_id"),
+            source="skill",
+            run_id=kw.get("run_id"),
+        )
+    elif canonical == "unsubscribeSkillContext":
+        kw = dict(args[0]) if (args and isinstance(args[0], dict)) else {}
+        res = await tool_unsubscribe_skill_context(
+            runtime,
+            principal,
+            skill_id=str(kw.get("skill_id") or ""),
+            subscription_id=str(kw.get("subscription_id") or ""),
+            rationale=str(kw.get("rationale") or ""),
+            source="skill",
+            run_id=kw.get("run_id"),
+        )
+    elif canonical == "skillPush":
+        kw = dict(args[0]) if (args and isinstance(args[0], dict)) else {}
+        res = await tool_skill_push(
+            runtime,
+            principal,
+            skill_id=str(kw.get("skill_id") or ""),
+            title=str(kw.get("title") or ""),
+            rationale=str(kw.get("rationale") or ""),
+            run_id=kw.get("run_id"),
+            claims=kw.get("claims"),
+            knowledge_items=kw.get("knowledge_items"),
         )
     elif canonical == "flagKnowledgeGap":
         kw = dict(args[0]) if (args and isinstance(args[0], dict)) else {}

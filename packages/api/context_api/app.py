@@ -26,6 +26,8 @@ from context_api.versioning_routes import AttributionMiddleware
 from context_api.versioning_routes import router as versioning_router
 from context_api.vocabulary_routes import router as vocabulary_router
 from context_api.context_hub_routes import router as context_hub_router
+from context_api.skills_routes import events_router as lake_events_router
+from context_api.skills_routes import router as skills_router
 from context_api.wiki_routes import router as wiki_router
 
 
@@ -145,6 +147,8 @@ def create_app(
     app.include_router(vocabulary_router)
     app.include_router(context_hub_router)
     app.include_router(wiki_router)
+    app.include_router(skills_router)
+    app.include_router(lake_events_router)
     app.add_middleware(AttributionMiddleware)
 
     # Mount /mcp/codemode BEFORE /mcp so prefix routing resolves unambiguously.

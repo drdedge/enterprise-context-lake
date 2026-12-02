@@ -16,6 +16,7 @@ from context_core.models import ActorMode, ChannelMode
 from context_core.policy import PolicyEngine, PrincipalDirectory
 from context_core.registry import AdapterRegistry, LlmMode
 from context_core.seeder import seed_store_from_fixtures
+from context_core.skill_context import SkillContextService
 from context_core.wiki import WikiService
 from context_agents.wiki_narrators import narrators_from_env
 from context_mcp.runtime import LakeRuntime
@@ -76,6 +77,7 @@ class AppRuntimeContext:
     uploads: UploadService
     mcp_runtime: LakeRuntime
     wiki: Any = None
+    skills: Any = None
     bundle_cache: TTLCache[Any, Any] = field(default_factory=lambda: TTLCache(maxsize=256, ttl=300.0))
     seed_fixtures: bool = True
     compile_initial_snapshots: bool = True
@@ -109,6 +111,9 @@ class AppRuntimeContext:
         ledger = getattr(self.registry, "ledger", None)
         if ledger is not None:
             ledger.close()
+        event_log = getattr(self.registry, "event_log", None)
+        if event_log is not None:
+            event_log.close()
         if self._temp_dir is not None:
             try:
                 self._temp_dir.cleanup()
@@ -242,6 +247,25 @@ def build_runtime_context_sync(
         models_enabled=lambda: registry.llm_mode != "deterministic",
     )
 
+    skills = SkillContextService(
+        get_store=lambda: registry.store,
+        get_policy=lambda: registry.policy,
+        get_versions=lambda: getattr(registry, "versions", None),
+        get_wiki=lambda: wiki,
+        get_event_log=lambda: getattr(registry, "event_log", None),
+    )
+
+    def _on_skill_sse(uris: list[str], list_changed: bool) -> None:
+        events.publish(
+            "skill_context_changed",
+            {
+                "resource_uris": uris,
+                "resources_list_changed": list_changed,
+            },
+        )
+
+    skills.register_notify_hook(_on_skill_sse)
+
     mcp_runtime = LakeRuntime(
         get_store=lambda: registry.store,
         get_retrieval=lambda: registry.retrieval,
@@ -250,7 +274,12 @@ def build_runtime_context_sync(
         get_snapshots=lambda: registry.snapshots,
         principal_resolver=_resolve_for_mcp,
         default_principal=default_principal,
-        extra={"wiki": wiki, "versions": lambda: getattr(registry, "versions", None)},
+        extra={
+            "wiki": wiki,
+            "skills": skills,
+            "versions": lambda: getattr(registry, "versions", None),
+            "event_log": lambda: getattr(registry, "event_log", None),
+        },
     )
 
     return AppRuntimeContext(
@@ -262,6 +291,7 @@ def build_runtime_context_sync(
         uploads=uploads,
         mcp_runtime=mcp_runtime,
         wiki=wiki,
+        skills=skills,
         seed_fixtures=seed_fixtures,
         compile_initial_snapshots=compile_initial_snapshots,
         _temp_dir=temp_dir_obj,

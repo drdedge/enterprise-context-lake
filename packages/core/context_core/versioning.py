@@ -30,10 +30,28 @@ from context_core.compression import ensure_utc, utc_now
 from context_core.models import Claim, Principal, WallSide
 from context_core.policy import PolicyEngine, wall_allows
 
-RecordType = Literal["entity", "knowledge_item", "topic", "claim", "memory", "watchlist", "vocab_term"]
-RECORD_TYPES: tuple[str, ...] = ("entity", "knowledge_item", "topic", "claim", "memory", "watchlist", "vocab_term")
+RecordType = Literal[
+    "entity",
+    "knowledge_item",
+    "topic",
+    "claim",
+    "memory",
+    "watchlist",
+    "vocab_term",
+    "skill_subscription",
+]
+RECORD_TYPES: tuple[str, ...] = (
+    "entity",
+    "knowledge_item",
+    "topic",
+    "claim",
+    "memory",
+    "watchlist",
+    "vocab_term",
+    "skill_subscription",
+)
 ChangeOp = Literal["upsert", "delete", "claim_create", "claim_update", "patch"]
-ChangeSource = Literal["ui", "api", "harness", "agent", "upload", "import", "system"]
+ChangeSource = Literal["ui", "api", "harness", "agent", "skill", "upload", "import", "system"]
 ChangeStatus = Literal["proposed", "merged", "rejected", "conflict", "failed"]
 VersionOp = Literal["baseline", "create", "update", "delete", "import"]
 ChannelName = Literal["dev", "staging", "production"]
@@ -478,6 +496,7 @@ TEXT_FIELD = {
     "memory": "content",
     "topic": "pref_label",
     "vocab_term": "description",
+    "skill_subscription": "rationale",
 }
 
 
@@ -486,6 +505,12 @@ def record_label(record_type: str, payload: dict[str, Any] | None) -> str:
         return ""
     if record_type == "vocab_term":
         return f"{payload.get('vocab')}:{payload.get('key')}"
+    if record_type == "skill_subscription":
+        skill = payload.get("skill_id") or ""
+        ttype = payload.get("target_type") or ""
+        tid = payload.get("target_id") or ""
+        label = payload.get("label") or f"{ttype}:{tid}"
+        return f"{skill} -> {label}" if skill else label
     for key in ("display_name", "pref_label", "key", "predicate"):
         if payload.get(key):
             if record_type == "claim":

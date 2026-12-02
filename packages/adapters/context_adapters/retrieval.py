@@ -300,6 +300,16 @@ class _BaseRetriever:
             if skill_ent is not None and skill_ent.entity_id not in subject_ids:
                 entities.append(skill_ent)
                 subject_ids.append(skill_ent.entity_id)
+            if not query.entity_keys and hasattr(self.store, "list_skill_subscriptions"):
+                subs = await self.store.list_skill_subscriptions(
+                    principal=eff, skill_id=query.skill_id, active_only=True
+                )
+                for sub in subs:
+                    if sub.target_type in ("entity", "wiki_page"):
+                        sub_ent = await self.store.get_entity(sub.target_id, principal=eff)
+                        if sub_ent is not None and sub_ent.entity_id not in subject_ids:
+                            entities.append(sub_ent)
+                            subject_ids.append(sub_ent.entity_id)
 
         raw_claims: list[Claim] = []
         if subject_ids:

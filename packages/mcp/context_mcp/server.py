@@ -31,6 +31,20 @@ from context_mcp.primitives import (
     tool_search,
 )
 from context_mcp.runtime import LakeRuntime, current_principal_var
+from context_mcp.events_adapter import maybe_mount_mcp_events
+from context_mcp.skill_provider import (
+    LakeSkillProvider,
+    get_skill_service,
+    make_subscriptions_listen_gate,
+)
+from context_mcp.skill_tools import (
+    read_skill_context_resource,
+    tool_list_skill_subscriptions,
+    tool_pull_skill_context,
+    tool_skill_push,
+    tool_subscribe_skill_context,
+    tool_unsubscribe_skill_context,
+)
 from context_mcp.wiki_tools import tool_wiki_ask, tool_wiki_read, tool_wiki_structure
 
 
@@ -117,16 +131,41 @@ class PrincipalPolicyMiddleware(Middleware):
             current_principal_var.reset(token)
 
 
-def create_primitive_mcp_server(runtime: LakeRuntime) -> FastMCP:
-    """Create Surface A FastMCP server (`/mcp`) with 12 compact typed primitive tools + resources."""
+def create_primitive_mcp_server(
+    runtime: LakeRuntime,
+    *,
+    subscription_bus: Any | None = None,
+    enable_mcp_events: bool | None = None,
+) -> FastMCP:
+    """Create Surface A FastMCP 4.2.6 server (`/mcp`) with typed primitive tools, Skills over MCP, and subscriptions."""
     mcp = FastMCP(
         name="enterprise-context-lake",
         instructions=(
             "Enterprise Context Lake MCP server: bitemporal institutional ontology, "
-            "decoupled claim/evidence ACLs, N-way conflicts, and caller-scoped personal memory."
+            "decoupled claim/evidence ACLs, N-way conflicts, skill context subscriptions & push, "
+            "native FastMCP 4.2 Skills over MCP, and caller-scoped personal memory."
         ),
     )
+    if subscription_bus is not None and hasattr(mcp._mcp_server, "subscriptions"):
+        mcp._mcp_server.subscriptions = subscription_bus
     mcp.add_middleware(PrincipalPolicyMiddleware(runtime, gate_memory_tool=True))
+    # Native FastMCP 4.2 Skills over MCP (SEP-2640) serving SKILL.md + caller-authorized pinned context files
+    mcp.add_provider(LakeSkillProvider(runtime))
+    # Fail-closed gate on MCP 2026-07-28 `subscriptions/listen` streams (inserted after FastMCPServerMiddleware)
+    mcp._mcp_server.middleware.append(make_subscriptions_listen_gate(runtime))
+
+    # Wire live MCP resource invalidation notifications from SkillContextService -> FastMCP subscriptions/listen
+    skill_svc = get_skill_service(runtime)
+
+    async def _on_skill_context_changed(uris: list[str], list_changed: bool) -> None:
+        for uri in uris:
+            await mcp.notify_resource_updated(uri)
+        if list_changed:
+            await mcp.notify_resources_changed()
+
+    skill_svc.register_notify_hook(_on_skill_context_changed)
+    # Optional feature-flagged SEP-3415 `fastmcp-events` adapter (off by default: LAKE_ENABLE_MCP_EVENTS=false)
+    maybe_mount_mcp_events(mcp, runtime, enabled=enable_mcp_events)
 
     async def _principal() -> Principal:
         return await runtime.resolve_principal(get_http_headers(include_all=True) or None)
@@ -578,6 +617,219 @@ def create_primitive_mcp_server(runtime: LakeRuntime) -> FastMCP:
         )
         return ToolResult(content=[mt.TextContent(type="text", text=res["answer_markdown"])], structured_content=res)
 
+    # Skill Context Subscriptions, Pinning & Governed Push (ADR-010)
+    @mcp.tool(
+        name="pull_skill_context",
+        description=(
+            "Pull all caller-authorized context subscribed or pinned to a skill in one call "
+            "(entities, claims, knowledge file chunks, topics, wiki sections, conflicts, and receipt)."
+        ),
+        meta={
+            "input_examples": [
+                {"skill_id": "cashflow-wire-reconciliation"},
+                {"skill_id": "gips-portfolio-reporting", "since_epoch": 1, "channel": "production"},
+            ]
+        },
+    )
+    async def pull_skill_context_tool(
+        skill_id: str,
+        since_epoch: int | None = None,
+        channel: Literal["dev", "staging", "production"] | None = None,
+        release: int | None = None,
+        as_of: str | None = None,
+        recorded_as_of: str | None = None,
+        include_skill_md: bool = True,
+    ) -> ToolResult:
+        principal = await _principal()
+        res = await tool_pull_skill_context(
+            runtime,
+            principal,
+            skill_id=skill_id,
+            since_epoch=since_epoch,
+            channel=channel,
+            release=release,
+            as_of=as_of,
+            recorded_as_of=recorded_as_of,
+            include_skill_md=include_skill_md,
+        )
+        if not res.get("found"):
+            return _make_tool_result(res, f"pull_skill_context '{skill_id}': not_found")
+        summary = (
+            f"pull_skill_context '{res['skill_id']}': {res['item_count']} subscribed items, "
+            f"{res['conflict_count']} conflicts, changed={res['changed']} "
+            f"(receipt={res['receipt_id']} data_epoch={res['data_epoch']})"
+        )
+        return _make_tool_result(res, summary)
+
+    @mcp.tool(
+        name="list_skill_subscriptions",
+        description="List active context subscriptions/pins and pending subscription proposals for a skill.",
+        meta={"input_examples": [{"skill_id": "cashflow-wire-reconciliation"}]},
+    )
+    async def list_skill_subscriptions_tool(
+        skill_id: str,
+        include_inactive: bool = False,
+    ) -> ToolResult:
+        principal = await _principal()
+        res = await tool_list_skill_subscriptions(
+            runtime,
+            principal,
+            skill_id=skill_id,
+            include_inactive=include_inactive,
+        )
+        if not res.get("found"):
+            return _make_tool_result(res, f"list_skill_subscriptions '{skill_id}': not_found")
+        summary = (
+            f"list_skill_subscriptions '{res['skill_id']}': "
+            f"{len(res['subscriptions'])} active, {len(res['pending_proposals'])} pending proposals"
+        )
+        return _make_tool_result(res, summary)
+
+    @mcp.tool(
+        name="subscribe_skill_context",
+        description=(
+            "Pin or subscribe a context target (entity, knowledge_item, topic, wiki_page, or claim_slice) "
+            "to a skill. Stewards apply immediately; skills/non-stewards submit a governed proposal for approval."
+        ),
+        meta={
+            "input_examples": [
+                {
+                    "skill_id": "crm-fund-mapping",
+                    "target_type": "knowledge_item",
+                    "target_id": "kf:dag-live-admin-nav",
+                    "section_ids": ["live-query-contract"],
+                    "rationale": "Pin live admin NAV contract chunk to CRM mapping skill",
+                }
+            ]
+        },
+    )
+    async def subscribe_skill_context_tool(
+        skill_id: str,
+        target_type: Literal["entity", "knowledge_item", "topic", "wiki_page", "claim_slice"],
+        target_id: str,
+        label: str = "",
+        context_purpose: str | None = None,
+        predicates: list[str] | None = None,
+        section_ids: list[str] | None = None,
+        facets: dict[str, Any] | None = None,
+        include_subtopics: bool = True,
+        pin_mode: Literal["live", "pinned"] = "live",
+        channel: Literal["dev", "staging", "production"] | None = None,
+        pinned_release: int | None = None,
+        pinned_version_no: int | None = None,
+        priority: int = 100,
+        rationale: str = "",
+        subscription_id: str | None = None,
+        run_id: str | None = None,
+    ) -> ToolResult:
+        principal = await _principal()
+        res = await tool_subscribe_skill_context(
+            runtime,
+            principal,
+            skill_id=skill_id,
+            target_type=target_type,
+            target_id=target_id,
+            label=label,
+            context_purpose=context_purpose,
+            predicates=predicates,
+            section_ids=section_ids,
+            facets=facets,
+            include_subtopics=include_subtopics,
+            pin_mode=pin_mode,
+            channel=channel,
+            pinned_release=pinned_release,
+            pinned_version_no=pinned_version_no,
+            priority=priority,
+            rationale=rationale,
+            subscription_id=subscription_id,
+            source="skill",
+            run_id=run_id,
+        )
+        summary = (
+            f"subscribe_skill_context '{skill_id}' -> {target_type}:{target_id}: "
+            f"status={res['status']} change_id={res.get('change_id')}"
+        )
+        return _make_tool_result(res, summary)
+
+    @mcp.tool(
+        name="unsubscribe_skill_context",
+        description="Remove or propose removing a context subscription from a skill.",
+        meta={
+            "input_examples": [
+                {"skill_id": "crm-fund-mapping", "subscription_id": "sub-crm-dual-role-policy"}
+            ]
+        },
+    )
+    async def unsubscribe_skill_context_tool(
+        skill_id: str,
+        subscription_id: str,
+        rationale: str = "",
+        run_id: str | None = None,
+    ) -> ToolResult:
+        principal = await _principal()
+        res = await tool_unsubscribe_skill_context(
+            runtime,
+            principal,
+            skill_id=skill_id,
+            subscription_id=subscription_id,
+            rationale=rationale,
+            source="skill",
+            run_id=run_id,
+        )
+        summary = (
+            f"unsubscribe_skill_context '{skill_id}' ({subscription_id}): "
+            f"status={res['status']} change_id={res.get('change_id')}"
+        )
+        return _make_tool_result(res, summary)
+
+    @mcp.tool(
+        name="skill_push",
+        description=(
+            "Push observations, claims, or knowledge items from a skill run into the lake through ADR-007 "
+            "approval rules (low-risk observations auto-land quarantined; privileged facts and notes queue for review)."
+        ),
+        meta={
+            "input_examples": [
+                {
+                    "skill_id": "cashflow-wire-reconciliation",
+                    "rationale": "Captured wire confirmation note during reconciliation run",
+                    "claims": [
+                        {
+                            "subject_canonical_key": "veh:alpha-credit-offshore-lp",
+                            "predicate": "wire_settlement_note",
+                            "object_value": "Citco wire confirmed T+1",
+                            "epistemic_status": "unverified_observation",
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    async def skill_push_tool(
+        skill_id: str,
+        title: str = "",
+        rationale: str = "",
+        run_id: str | None = None,
+        claims: list[dict[str, Any]] | None = None,
+        knowledge_items: list[dict[str, Any]] | None = None,
+    ) -> ToolResult:
+        principal = await _principal()
+        res = await tool_skill_push(
+            runtime,
+            principal,
+            skill_id=skill_id,
+            title=title,
+            rationale=rationale,
+            run_id=run_id,
+            claims=claims,
+            knowledge_items=knowledge_items,
+        )
+        summary = (
+            f"skill_push '{res['skill_id']}': status={res['status']} "
+            f"items={res['item_count']} change_id={res['change_id']}"
+        )
+        return _make_tool_result(res, summary)
+
     @mcp.resource(
         "context://memory/me",
         name="personal_memory",
@@ -598,6 +850,17 @@ def create_primitive_mcp_server(runtime: LakeRuntime) -> FastMCP:
     async def skill_resource(skill_id: str) -> str:
         principal = await _principal()
         data = await read_skill_resource(runtime, principal, skill_id)
+        return json.dumps(data, indent=2)
+
+    @mcp.resource(
+        "context://skills/{skill_id}/context",
+        name="skill_subscribed_context",
+        description="Live subscribable context pack for a skill (ACL-filtered subscribed entities, chunks, topics, wiki sections, and receipt).",
+        mime_type="application/json",
+    )
+    async def skill_context_resource(skill_id: str) -> str:
+        principal = await _principal()
+        data = await read_skill_context_resource(runtime, principal, skill_id)
         return json.dumps(data, indent=2)
 
     return mcp

@@ -393,6 +393,81 @@ class SkillBinding(BaseModel):
     active: bool = True
 
 
+SubscriptionTargetType = Literal[
+    "entity",
+    "knowledge_item",
+    "topic",
+    "wiki_page",
+    "claim_slice",
+]
+SubscriptionPinMode = Literal["live", "pinned"]
+
+
+class SkillSubscription(BaseModel):
+    """Polymorphic context pin / pub-sub subscription attached to a skill (ADR-010)."""
+
+    subscription_id: str
+    skill_id: str
+    target_type: SubscriptionTargetType
+    target_id: str
+    label: str = ""
+    context_purpose: str | None = None
+    predicates: list[str] = Field(default_factory=list)
+    section_ids: list[str] = Field(default_factory=list)
+    facets: dict[str, Any] = Field(default_factory=dict)
+    include_subtopics: bool = True
+    pin_mode: SubscriptionPinMode = "live"
+    channel: Literal["dev", "staging", "production"] | None = None
+    pinned_release: int | None = None
+    pinned_version_no: int | None = None
+    priority: int = 100
+    active: bool = True
+    wall_side: WallSide = WallSide.public_side
+    read_acl_groups: list[str] = Field(default_factory=lambda: ["firm-all"])
+    write_acl_groups: list[str] = Field(default_factory=lambda: ["fund-stewards"])
+    requested_by: str = "system"
+    rationale: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("skill_id")
+    @classmethod
+    def _norm_skill_id(cls, value: str) -> str:
+        s = value.strip().lower()
+        if s.startswith("skill:"):
+            s = s.removeprefix("skill:")
+        return s
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _norm_sub_dt(cls, value: Any) -> datetime:
+        return ensure_utc(value) or utc_now()
+
+
+class SkillSubscriptionInput(BaseModel):
+    """Input payload for creating or proposing a skill context subscription."""
+
+    subscription_id: str | None = None
+    target_type: SubscriptionTargetType
+    target_id: str
+    label: str = ""
+    context_purpose: str | None = None
+    predicates: list[str] = Field(default_factory=list)
+    section_ids: list[str] = Field(default_factory=list)
+    facets: dict[str, Any] = Field(default_factory=dict)
+    include_subtopics: bool = True
+    pin_mode: SubscriptionPinMode = "live"
+    channel: Literal["dev", "staging", "production"] | None = None
+    pinned_release: int | None = None
+    pinned_version_no: int | None = None
+    priority: int = 100
+    active: bool = True
+    wall_side: WallSide | None = None
+    read_acl_groups: list[str] | None = None
+    write_acl_groups: list[str] | None = None
+    rationale: str = ""
+
+
 class ClaimFacets(BaseModel):
     """Plane 3 orthogonal information facets."""
 

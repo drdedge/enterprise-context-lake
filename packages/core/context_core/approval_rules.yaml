@@ -58,17 +58,35 @@ rules:
     approval: auto
 
   - id: agent-proposal-low-risk
-    description: Agents and harnesses may add unverified observations, candidate SOPs and disputes.
+    description: Agents, skills, and harnesses may add unverified observations, candidate SOPs and disputes.
     match:
       record_types: [claim]
       ops: [claim_create]
-      sources: [agent, harness]
+      sources: [agent, harness, skill]
       epistemic_statuses: [unverified_observation, candidate_sop, disputed]
     approval: auto
 
+  - id: skill-subscription-steward
+    description: Stewards may directly pin, update, or remove skill context subscriptions within their wall.
+    match:
+      record_types: [skill_subscription]
+      author_is_steward: true
+    approval: auto
+
+  - id: skill-subscription-request
+    description: >-
+      Skills, agents, and non-stewards may propose context subscriptions/pins, which require steward
+      approval (or a future bounded subscription-approval agent within allowed scope).
+    match:
+      record_types: [skill_subscription]
+      author_is_steward: false
+    approval: review
+    approvers: [steward]
+    min_approvals: 1
+
   - id: agent-privileged
-    description: An agent or harness changing approved facts, directives or entities needs a steward.
-    match: {sources: [agent, harness], record_types: [claim, entity, knowledge_item, topic, vocab_term]}
+    description: An agent, skill, or harness changing approved facts, directives, entities, or knowledge items needs a steward.
+    match: {sources: [agent, harness, skill], record_types: [claim, entity, knowledge_item, topic, vocab_term]}
     approval: review
     approvers: [steward]
     min_approvals: 1
