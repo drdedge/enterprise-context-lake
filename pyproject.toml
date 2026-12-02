@@ -25,7 +25,7 @@ dependencies = [
     "sse-starlette>=2.2.0",
     "python-dotenv>=1.0.1",
     "mcp>=2.0.0",
-    "fastmcp>=4.0.0",
+    "fastmcp>=4.2.6",
     "langchain>=1.5.0",
     "deepagents>=0.7.0",
     "langgraph>=1.2.0",
@@ -42,6 +42,9 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
     "hypothesis>=6.120.0",
+]
+events = [
+    "fastmcp[events]>=4.2.6",
 ]
 
 [tool.setuptools]

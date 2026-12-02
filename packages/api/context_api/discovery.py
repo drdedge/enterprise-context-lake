@@ -8,19 +8,19 @@ from context_core.models import Claim, ContextBundle, Entity, KnowledgeItem
 
 
 def render_llms_txt(skills: list[KnowledgeItem]) -> str:
-    """Render concise machine-readable `/llms.txt` catalog (ADR-004, ADR-005)."""
+    """Render concise machine-readable `/llms.txt` catalog (ADR-004, ADR-005, ADR-010)."""
     skill_lines = [
-        f"- `{sk.slug}` (`context://skills/{sk.slug}`): {sk.metadata.get('description') or sk.display_name} "
+        f"- `{sk.slug}` (`skill://{sk.slug}/SKILL.md`, `context://skills/{sk.slug}/context`): {sk.metadata.get('description') or sk.display_name} "
         f"[include_tools: {', '.join(sk.metadata.get('include_tools', []))}]"
         for sk in skills
     ]
     lines = [
         "# Enterprise Context Lake",
         "",
-        "> Bitemporal institutional knowledge substrate with fail-closed MNPI wall barriers, decoupled claim/evidence ACLs, N-way conflict resolution, dual FastMCP + Server-Side Code Mode, and caller-isolated personal memory.",
+        "> Bitemporal institutional knowledge substrate with fail-closed MNPI wall barriers, decoupled claim/evidence ACLs, N-way conflict resolution, skill context subscriptions & push, dual FastMCP 4.2 + Server-Side Code Mode, and caller-isolated personal memory.",
         "",
         "## Agent & MCP Endpoints",
-        "- Standard Typed FastMCP (Streamable HTTP): `/mcp` (tools: `filter`, `search`, `read`, `neighbours`, `lookup`, `resolve_context`, `flag_knowledge_gap`, `propose_update`, `memory_upsert`, `read_wiki_structure`, `read_wiki_contents`, `ask_wiki_question`; resources: `context://memory/me`, `context://skills/{skill_id}`)",
+        "- Standard Typed FastMCP 4.2 (Streamable HTTP): `/mcp` (tools: `filter`, `search`, `read`, `neighbours`, `lookup`, `resolve_context`, `flag_knowledge_gap`, `propose_update`, `memory_upsert`, `read_wiki_structure`, `read_wiki_contents`, `ask_wiki_question`, `pull_skill_context`, `list_skill_subscriptions`, `subscribe_skill_context`, `unsubscribe_skill_context`, `skill_push`; resources: `context://memory/me`, `context://skills/{skill_id}`, `context://skills/{skill_id}/context`, plus native SEP-2640 `skill://{slug}/SKILL.md` and `skill://{slug}/context/*`)",
         "- Server-Side Code Mode FastMCP (Streamable HTTP): `/mcp/codemode` (tools: `search_sdk`, `execute_code` inside zero-egress Node 24 `--permission` isolate)",
         "- Agent Manifest: `GET /agents`",
         "",
@@ -28,6 +28,8 @@ def render_llms_txt(skills: list[KnowledgeItem]) -> str:
         "- `GET /healthz` / `GET /api/v1/health`: health, `data_epoch`, `policy_epoch`, active hexagonal adapters",
         "- `GET/PUT /api/v1/config/adapters`: runtime hot-swap across `store`, `retrieval`, and `llm_mode`",
         "- `POST /api/v1/context/bundle` & `GET /api/v1/context/resolve`: two-channel stratified context bundle (`facts`, `directives`, `conflicts`, `memories`, immutable `ContextAssemblyReceipt`)",
+        "- `GET /api/v1/skills`, `GET /api/v1/skills/{skill_id}/context`, `GET /api/v1/skills/{skill_id}/changes`, `GET/POST/DELETE /api/v1/skills/{skill_id}/subscriptions`, `POST /api/v1/skills/{skill_id}/push`: skill context pinning, one-call subscribed pull, opaque-cursor change polling, and governed push (ADR-010)",
+        "- `GET /api/v1/events/catalog` & `POST /api/v1/events/poll`: SEP-3415-aligned canonical event catalog (`lake.skill_context.changed`, `lake.proposal.created`, `lake.conflict.opened`) and ACL-filtered pointer-only cursor polling",
         "- `GET /api/v1/entities` & `GET /api/v1/entities/{id_or_key}`: canonical four-plane entities (supports `Accept: text/markdown`)",
         "- `GET /api/v1/search`: zero-leakage lexical + alias + facet search",
         "- `GET/POST/PATCH /api/v1/topics`: dynamic hierarchical SKOS topics (`financial` & `non_financial`, strictly post-ACL counts)",
@@ -51,7 +53,7 @@ def render_llms_txt(skills: list[KnowledgeItem]) -> str:
 
 
 def build_agents_manifest(skills: list[KnowledgeItem]) -> dict[str, Any]:
-    """Build structured `GET /agents` discovery manifest (ADR-005)."""
+    """Build structured `GET /agents` discovery manifest (ADR-005, ADR-010)."""
     return {
         "name": "Enterprise Context Lake",
         "version": "0.1.0",
@@ -71,11 +73,18 @@ def build_agents_manifest(skills: list[KnowledgeItem]) -> dict[str, Any]:
             "read_wiki_structure",
             "read_wiki_contents",
             "ask_wiki_question",
+            "pull_skill_context",
+            "list_skill_subscriptions",
+            "subscribe_skill_context",
+            "unsubscribe_skill_context",
+            "skill_push",
         ],
         "code_mode_tools": ["search_sdk", "execute_code"],
         "resources": [
             "context://memory/me",
             "context://skills/{skill_id}",
+            "context://skills/{skill_id}/context",
+            "skill://{skill_id}/SKILL.md",
         ],
         "skills": [
             {
@@ -84,6 +93,8 @@ def build_agents_manifest(skills: list[KnowledgeItem]) -> dict[str, Any]:
                 "description": sk.metadata.get("description", ""),
                 "include_tools": sk.metadata.get("include_tools", []),
                 "resource_uri": f"context://skills/{sk.slug}",
+                "context_resource_uri": f"context://skills/{sk.slug}/context",
+                "skill_uri": f"skill://{sk.slug}/SKILL.md",
             }
             for sk in skills
         ],

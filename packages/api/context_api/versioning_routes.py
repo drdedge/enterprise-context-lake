@@ -84,11 +84,67 @@ def _check_type(record_type: str) -> str:
     return record_type
 
 
-async def _after_write(request: Request, reason: str) -> int:
+async def _after_write(request: Request, reason: str, cs: Any | None = None) -> int:
     ctx = _ctx(request)
     epochs = await ctx.registry.store.get_epochs()
     ctx.bundle_cache.clear()
     ctx.events.publish("epoch_updated", {"reason": reason, "data_epoch": epochs.data_epoch})
+    skills_svc = getattr(ctx, "skills", None)
+    if skills_svc is not None and cs is not None:
+        from context_core.models import WallSide
+
+        for idx, item in enumerate(getattr(cs, "items", [])):
+            rt = item.record_type
+            rec = item.after or item.before or {}
+            wall_raw = item.wall_side_after or item.wall_side_before or "public_side"
+            try:
+                wall = WallSide(wall_raw)
+            except Exception:
+                wall = WallSide.public_side
+            acl = list(item.read_acl_after or rec.get("read_acl_groups") or ["firm-all"])
+            mut_id = f"{cs.change_id}:{idx}:{rt}"
+            if rt == "skill_subscription":
+                sk_id = str(rec.get("skill_id") or "")
+                if sk_id:
+                    await skills_svc.notify_skill_change(
+                        skill_ids=[sk_id],
+                        change_kind="subscription_changed",
+                        target_type=str(rec.get("target_type") or "skill_subscription"),
+                        target_id=str(rec.get("target_id") or item.record_id or ""),
+                        summary=cs.title,
+                        wall_side=wall,
+                        read_acl_groups=acl,
+                        resources_list_changed=True,
+                        mutation_id=mut_id,
+                    )
+            elif rt == "claim":
+                subj = str(rec.get("subject_id") or "")
+                if subj:
+                    await skills_svc.notify_for_target_change(
+                        target_type="entity",
+                        target_id=subj,
+                        change_kind="claim_written",
+                        summary=cs.title,
+                        wall_side=wall,
+                        read_acl_groups=acl,
+                        mutation_id=mut_id,
+                    )
+            elif rt in ("entity", "knowledge_item", "topic"):
+                tid = str(
+                    rec.get("slug") if rt == "topic" else (item.record_id or rec.get("item_id") or rec.get("entity_id") or "")
+                )
+                if tid:
+                    await skills_svc.notify_for_target_change(
+                        target_type=rt,
+                        target_id=tid,
+                        change_kind=f"{rt}_updated",
+                        summary=cs.title,
+                        wall_side=wall,
+                        read_acl_groups=acl,
+                        topic_slugs=list(rec.get("topics") or []),
+                        resources_list_changed=(rt == "knowledge_item" and rec.get("knowledge_kind") == "skill_procedure"),
+                        mutation_id=mut_id,
+                    )
     return epochs.data_epoch
 
 
@@ -121,7 +177,39 @@ async def create_change_set(body: ChangeSetCreateBody, request: Request, princip
         agent_id=body.agent_id, run_id=body.run_id,
     )
     if cs.status == "merged":
-        await _after_write(request, "change_set_merged")
+        await _after_write(request, "change_set_merged", cs=cs)
+    elif cs.status == "proposed":
+        skills_svc = getattr(_ctx(request), "skills", None)
+        if skills_svc is not None:
+            from context_core.models import WallSide
+
+            walls = [
+                WallSide(it.wall_side_after or it.wall_side_before or "public_side")
+                for it in cs.items
+            ]
+            env_wall = WallSide.private_side if any(w == WallSide.private_side for w in walls) else WallSide.public_side
+            acls = sorted(
+                {
+                    g
+                    for it in cs.items
+                    for g in (it.read_acl_after or (it.after or {}).get("read_acl_groups") or ["firm-all"])
+                }
+            )
+            sk_id = next(
+                (
+                    str((it.after or {}).get("skill_id") or "")
+                    for it in cs.items
+                    if it.record_type == "skill_subscription" and (it.after or {}).get("skill_id")
+                ),
+                None,
+            )
+            await skills_svc.emit_proposal_created(
+                cs,
+                skill_id=sk_id,
+                scope_summary={"item_count": len(cs.items), "wall_side": env_wall.value},
+                wall_side=env_wall,
+                read_acl_groups=acls or ["firm-all"],
+            )
     return {"change_set": svc.view(cs, principal)}
 
 
@@ -155,7 +243,7 @@ async def approve_change_set(change_id: str, body: DecisionBody, request: Reques
     svc = _svc(request)
     cs = await svc.approve(change_id, principal, body.comment)
     if cs.status == "merged":
-        await _after_write(request, "change_set_merged")
+        await _after_write(request, "change_set_merged", cs=cs)
     return {"change_set": svc.view(cs, principal)}
 
 
@@ -171,7 +259,7 @@ async def revert_change_set(change_id: str, body: RevertBody, request: Request, 
     svc = _svc(request)
     cs = await svc.revert(change_id, principal, body.reason)
     if cs.status == "merged":
-        await _after_write(request, "change_set_reverted")
+        await _after_write(request, "change_set_reverted", cs=cs)
     return {"change_set": svc.view(cs, principal)}
 
 
@@ -264,6 +352,19 @@ async def move_channel(name: str, body: ChannelMoveBody, request: Request, princ
     ctx = _ctx(request)
     ctx.bundle_cache.clear()
     ctx.events.publish("channel_moved", {"channel": name, "release_id": body.release_id})
+    skills_svc = getattr(ctx, "skills", None)
+    if skills_svc is not None:
+        all_subs = await ctx.registry.store.list_skill_subscriptions(principal=None, active_only=True)
+        affected_skills = sorted({s.skill_id for s in all_subs if s.channel == name or s.channel is None})
+        if affected_skills:
+            await skills_svc.notify_skill_change(
+                skill_ids=affected_skills,
+                change_kind="channel_moved",
+                target_type="channel",
+                target_id=name,
+                summary=f"Channel {name} moved to release {body.release_id}",
+                mutation_id=f"channel:{name}:rel{body.release_id}",
+            )
     return out
 
 

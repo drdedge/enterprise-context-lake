@@ -26,6 +26,7 @@ from context_core.models import (
     MemoryRecord,
     MemoryUpsertInput,
     Principal,
+    SkillSubscription,
     Topic,
     TopicPatchInput,
     WatchlistRecord,
@@ -211,6 +212,20 @@ class VersionedStore:
         self._record(
             "watchlist", w.user_id, payload, wall_side=None, read_acl=None, owner=w.user_id,
             author=author, op=op, title="Update watchlist",
+        )
+
+    def _record_skill_subscription(
+        self, sub: SkillSubscription, *, author: Principal | None = None, op: str | None = None
+    ) -> None:
+        self._record(
+            "skill_subscription",
+            sub.subscription_id,
+            sub.model_dump(mode="json"),
+            wall_side=wall_value(sub.wall_side),
+            read_acl=list(sub.read_acl_groups),
+            author=author,
+            op=op,
+            title=f"Skill subscription {sub.skill_id} -> {sub.target_type}:{sub.target_id}",
         )
 
     async def _raw_claim(self, claim: Claim) -> Claim:
@@ -410,6 +425,30 @@ class VersionedStore:
         self._record_watchlist(result, author=principal)
         return result
 
+    async def upsert_skill_subscription(self, subscription: SkillSubscription) -> SkillSubscription:
+        result = await self._inner.upsert_skill_subscription(subscription)
+        self._record_skill_subscription(result)
+        return result
+
+    async def delete_skill_subscription(self, subscription_id: str) -> bool:
+        existing = (
+            await self._inner.get_skill_subscription_raw(subscription_id)
+            if hasattr(self._inner, "get_skill_subscription_raw")
+            else None
+        )
+        deleted = await self._inner.delete_skill_subscription(subscription_id)
+        if deleted:
+            self._record(
+                "skill_subscription",
+                subscription_id,
+                None,
+                wall_side=wall_value(existing.wall_side) if existing else None,
+                read_acl=list(existing.read_acl_groups) if existing else None,
+                op="delete",
+                title=f"Delete skill subscription {subscription_id}",
+            )
+        return deleted
+
     @staticmethod
     def _describe(record_type: str, rec: Any) -> tuple[str, dict[str, Any], str | None, list[str] | None, str | None]:
         """(record_id, payload, wall_side, read_acl, owner) for a domain record."""
@@ -427,6 +466,8 @@ class VersionedStore:
             return rec.user_id, rec.model_dump(mode="json", exclude={"alerts"}), None, None, rec.user_id
         if record_type == "vocab_term":
             return rec.term_id, rec.model_dump(mode="json"), None, None, None
+        if record_type == "skill_subscription":
+            return rec.subscription_id, rec.model_dump(mode="json"), wall_value(rec.wall_side), list(rec.read_acl_groups), None
         raise ValueError(record_type)
 
     async def import_state(self, state: dict[str, Any], *, reset_epochs: bool = False) -> None:
@@ -442,6 +483,7 @@ class VersionedStore:
             "memory": state.get("memories", []),
             "watchlist": state.get("watchlists", []),
             "claim": state.get("claims", []),
+            "skill_subscription": state.get("skill_subscriptions", []),
             # Every term after the import: the defaults, imported terms and terms proposed for
             # values first seen in this import
             "vocab_term": await self._inner.list_vocab_terms() if hasattr(self._inner, "list_vocab_terms") else [],

@@ -14,6 +14,8 @@ AllowedEventType = Literal[
     "claim_written",
     "conflict_resolved",
     "snapshot_published",
+    "channel_moved",
+    "skill_context_changed",
 ]
 
 

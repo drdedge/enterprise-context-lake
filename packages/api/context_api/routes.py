@@ -1443,6 +1443,31 @@ async def create_claim(
             "data_epoch": res.data_epoch,
         },
     )
+    if getattr(ctx, "skills", None) is not None:
+        await ctx.skills.notify_for_target_change(
+            target_type="entity",
+            target_id=res.claim.subject_id,
+            change_kind="claim_written",
+            summary=f"Claim {res.claim.predicate} written on {res.claim.subject_id}",
+            wall_side=res.claim.acl.wall_side,
+            read_acl_groups=list(res.claim.acl.read_acl_groups),
+            mutation_id=f"claim:{res.claim.claim_id}:ep{res.data_epoch}",
+        )
+        if res.conflict_detected and res.conflict_set_id:
+            ent_raw = (
+                await ctx.registry.store.get_entity_raw(res.claim.subject_id)
+                if hasattr(ctx.registry.store, "get_entity_raw")
+                else None
+            )
+            ent_key = ent_raw.canonical_key if ent_raw is not None else res.claim.subject_id
+            await ctx.skills.emit_conflict_opened(
+                conflict_set_id=res.conflict_set_id,
+                entity_key=ent_key,
+                predicate=res.claim.predicate,
+                claim_count=2,
+                wall_side=res.claim.acl.wall_side,
+                read_acl_groups=list(res.claim.acl.read_acl_groups),
+            )
     return {
         "claim": res.claim.model_dump(mode="json"),
         "conflict_detected": res.conflict_detected,
@@ -1480,6 +1505,16 @@ async def patch_claim(
             "data_epoch": res.data_epoch,
         },
     )
+    if getattr(ctx, "skills", None) is not None:
+        await ctx.skills.notify_for_target_change(
+            target_type="entity",
+            target_id=res.claim.subject_id,
+            change_kind="claim_written",
+            summary=f"Claim {res.claim.predicate} updated on {res.claim.subject_id}",
+            wall_side=res.claim.acl.wall_side,
+            read_acl_groups=list(res.claim.acl.read_acl_groups),
+            mutation_id=f"claim-patch:{res.claim.claim_id}:ep{res.data_epoch}",
+        )
     return {
         "claim": res.claim.model_dump(mode="json"),
         "superseded_claim_id": res.superseded_claim_id,
@@ -1686,6 +1721,18 @@ async def resolve_conflict(
             "data_epoch": epochs.data_epoch,
         },
     )
+    if getattr(ctx, "skills", None) is not None:
+        await ctx.skills.notify_for_target_change(
+            target_type="entity",
+            target_id=resolved.subject_id,
+            change_kind="conflict_resolved",
+            summary=f"Conflict {resolved.conflict_set_id} resolved on {resolved.subject_id}",
+            wall_side=approved_claim.acl.wall_side if approved_claim else principal.wall_side,
+            read_acl_groups=(
+                list(approved_claim.acl.read_acl_groups) if approved_claim else ["firm-all"]
+            ),
+            mutation_id=f"conflict-resolved:{resolved.conflict_set_id}:ep{epochs.data_epoch}",
+        )
     return {
         "conflict": resolved.model_dump(mode="json"),
         "approved_claim": approved_claim.model_dump(mode="json") if approved_claim else None,

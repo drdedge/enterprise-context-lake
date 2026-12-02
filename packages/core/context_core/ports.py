@@ -32,6 +32,7 @@ from context_core.models import (
     SearchFilter,
     SearchHit,
     SkillBinding,
+    SkillSubscription,
     SnapshotManifest,
     StalenessReport,
     Topic,
@@ -133,6 +134,20 @@ class StorePort(Protocol):
         skill_entity_id: str | None = None,
         target_entity_id: str | None = None,
     ) -> list[SkillBinding]: ...
+    async def upsert_skill_subscription(self, subscription: SkillSubscription) -> SkillSubscription: ...
+    async def get_skill_subscription(
+        self, subscription_id: str, *, principal: Principal
+    ) -> SkillSubscription | None: ...
+    async def list_skill_subscriptions(
+        self,
+        *,
+        principal: Principal | None = None,
+        skill_id: str | None = None,
+        target_type: str | None = None,
+        target_id: str | None = None,
+        active_only: bool = True,
+    ) -> list[SkillSubscription]: ...
+    async def delete_skill_subscription(self, subscription_id: str) -> bool: ...
 
     # Bitemporal Claims & N-Way Conflicts
     async def write_claim(self, payload: ClaimCreateInput, *, principal: Principal) -> ClaimWriteResult: ...
@@ -275,3 +290,22 @@ class StalenessCheckable(Protocol):
     """Optional deterministic zero-LLM SHA-256 staleness verification capability."""
 
     async def diff_staleness(self, *, wall_side: str | None = None) -> StalenessReport: ...
+
+
+@runtime_checkable
+class EventLogPort(Protocol):
+    """Durable, monotonic SEP-3415-aligned event log port (SQLite locally; Redis/Docket in multi-replica)."""
+
+    def append(self, envelope: Any) -> Any: ...
+    def latest_seq(self) -> int: ...
+    def min_seq(self) -> int: ...
+    def query_since(
+        self,
+        *,
+        name: str | None = None,
+        since_seq: int | None = None,
+        since_epoch: int | None = None,
+        limit: int = 200,
+    ) -> tuple[list[Any], int, bool]: ...
+    def close(self) -> None: ...
+

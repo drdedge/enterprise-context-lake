@@ -25,6 +25,7 @@ from context_core.models import (
     KnowledgeItem,
     MemoryUpsertInput,
     Principal,
+    SkillSubscription,
     Topic,
     TopicPatchInput,
     WatchlistUpdateInput,
@@ -100,11 +101,11 @@ class ChangeSetService:
 
     async def _steward_groups(self, record_type: str, after: dict[str, Any] | None, before: dict[str, Any] | None) -> list[str]:
         rec = after or before or {}
-        if record_type in ("entity", "knowledge_item"):
+        if record_type in ("entity", "knowledge_item", "skill_subscription"):
             groups = set(rec.get("write_acl_groups") or [])
             if before:
                 groups |= set(before.get("write_acl_groups") or [])
-            return sorted(groups)
+            return sorted(groups) or ["fund-stewards"]
         if record_type in ("topic", "vocab_term"):
             groups = {rec.get("owner_group") or "fund-stewards"}
             if before and before.get("owner_group"):
@@ -282,6 +283,42 @@ class ChangeSetService:
             merged = {**(before_v.payload if before_v and before_v.payload else {}), **payload}
             after = model.model_validate(merged).model_dump(mode="json")
             payload = after
+        elif rt == "skill_subscription":
+            if op == "delete":
+                record_id = record_id or payload.get("subscription_id")
+                if not record_id:
+                    raise ValidationError("skill_subscription delete needs record_id or subscription_id")
+                before_v = self.ledger.latest_version("skill_subscription", record_id)
+                if before_v is None or before_v.payload is None:
+                    getter = getattr(self.store, "get_skill_subscription_raw", None)
+                    existing_sub = await getter(record_id) if getter is not None else None
+                    if existing_sub is None:
+                        raise NotFoundError(f"Skill subscription not found: {record_id}")
+                    before_v = VersionRecord(
+                        record_type="skill_subscription",
+                        record_id=record_id,
+                        version_no=0,
+                        change_id="direct",
+                        op="baseline",
+                        recorded_at=ts(),
+                        wall_side=wall_value(existing_sub.wall_side),
+                        read_acl_groups=list(existing_sub.read_acl_groups),
+                        label=record_label("skill_subscription", existing_sub.model_dump(mode="json")),
+                        payload=existing_sub.model_dump(mode="json"),
+                    )
+                after = None
+                payload = {"subscription_id": record_id}
+            elif op == "upsert":
+                record_id = record_id or payload.get("subscription_id") or f"sub-{uuid.uuid4().hex[:12]}"
+                payload["subscription_id"] = record_id
+                before_v = self.ledger.latest_version("skill_subscription", record_id)
+                merged = {**(before_v.payload if before_v and before_v.payload else {}), **payload}
+                if not merged.get("requested_by"):
+                    merged["requested_by"] = author.user_id
+                after = SkillSubscription.model_validate(merged).model_dump(mode="json")
+                payload = after
+            else:
+                raise ValidationError(f"Unsupported op {op} for skill_subscription")
         elif rt == "memory":
             owner = author.user_id
             if op == "delete":
@@ -316,7 +353,7 @@ class ChangeSetService:
         wall_after = wall_value((after or {}).get("wall_side") or ((after or {}).get("acl") or {}).get("wall_side")) if after else None
         read_after: list[str] | None = None
         if after is not None:
-            read_after = after.get("read_acl_groups") if rt in ("entity", "knowledge_item") else (
+            read_after = after.get("read_acl_groups") if rt in ("entity", "knowledge_item", "skill_subscription") else (
                 (after.get("acl") or {}).get("read_acl_groups") if rt == "claim" else None
             )
         if raw.base_version is not None and before_v is not None and raw.base_version != before_v.version_no:
@@ -552,6 +589,10 @@ class ChangeSetService:
             await store.delete_memory(item.record_id, principal=author)
         elif rt == "watchlist":
             await store.put_watchlist(WatchlistUpdateInput.model_validate(p), principal=author)
+        elif rt == "skill_subscription" and op == "upsert":
+            await store.upsert_skill_subscription(SkillSubscription.model_validate({**p, "updated_at": ts()}))
+        elif rt == "skill_subscription" and op == "delete":
+            await store.delete_skill_subscription(item.record_id or p.get("subscription_id"))
         else:  # pragma: no cover
             raise ValidationError(f"Cannot apply {rt}/{op}")
 
@@ -624,6 +665,12 @@ class ChangeSetService:
             if prev is None or prev.payload is None:
                 return ChangeItemInput(record_type=rt, op="upsert", record_id=v.record_id, payload={**(v.payload or {}), "status": "deprecated"})  # type: ignore[arg-type]
             return ChangeItemInput(record_type=rt, op="upsert", record_id=v.record_id, payload=dict(prev.payload))  # type: ignore[arg-type]
+        if rt == "skill_subscription":
+            if v.payload is None:
+                return ChangeItemInput(record_type="skill_subscription", op="upsert", record_id=v.record_id, payload=dict(prev.payload or {}) if prev else {})
+            if prev is None or prev.payload is None:
+                return ChangeItemInput(record_type="skill_subscription", op="delete", record_id=v.record_id, payload={"subscription_id": v.record_id})
+            return ChangeItemInput(record_type="skill_subscription", op="upsert", record_id=v.record_id, payload=dict(prev.payload))
         if rt == "claim":
             current = Claim.model_validate(v.payload)
             if prev is None or prev.payload is None:

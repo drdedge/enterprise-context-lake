@@ -56,6 +56,7 @@ from context_core.models import (
     Position,
     Principal,
     SkillBinding,
+    SkillSubscription,
     StalenessItem,
     StalenessReport,
     Topic,
@@ -151,6 +152,7 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
         self._positions: dict[str, Position] = {}
         self._coverages: dict[str, Coverage] = {}
         self._skill_bindings: dict[str, SkillBinding] = {}
+        self._skill_subscriptions: dict[str, SkillSubscription] = {}
         self._claims: dict[str, Claim] = {}
         self._conflicts: dict[str, ConflictSet] = {}
         self._topics: dict[str, Topic] = {}
@@ -366,6 +368,9 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
             "positions": [p.model_dump(mode="json") for p in self._positions.values()],
             "coverages": [c.model_dump(mode="json") for c in self._coverages.values()],
             "skill_bindings": [sb.model_dump(mode="json") for sb in self._skill_bindings.values()],
+            "skill_subscriptions": [
+                sub.model_dump(mode="json") for sub in self._skill_subscriptions.values()
+            ],
             "claims": [c.model_dump(mode="json") for c in self._claims.values()],
             "conflict_sets": [
                 cs.model_copy(update={"claims": []}).model_dump(mode="json")
@@ -410,6 +415,10 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
         self._skill_bindings = {
             sb["binding_id"]: SkillBinding.model_validate(sb)
             for sb in raw.get("skill_bindings", [])
+        }
+        self._skill_subscriptions = {
+            sub["subscription_id"]: SkillSubscription.model_validate(sub)
+            for sub in raw.get("skill_subscriptions", [])
         }
         self._claims = {c["claim_id"]: Claim.model_validate(c) for c in raw.get("claims", [])}
         self._conflicts = {
@@ -783,6 +792,80 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
                 continue
             out.append(clone_model(sb))
         return out
+
+    async def upsert_skill_subscription(self, subscription: SkillSubscription) -> SkillSubscription:
+        await self._ensure_init()
+        async with self._lock:
+            self._skill_subscriptions[subscription.subscription_id] = clone_model(subscription)
+            self._bump_data_epoch(
+                f"upsert_skill_subscription:{subscription.subscription_id}",
+                subscription.requested_by or "system",
+            )
+            self._persist_meta_sync()
+        return subscription
+
+    async def get_skill_subscription_raw(self, subscription_id: str) -> SkillSubscription | None:
+        await self._ensure_init()
+        sub = self._skill_subscriptions.get(subscription_id)
+        return clone_model(sub) if sub is not None else None
+
+    async def get_skill_subscription(
+        self, subscription_id: str, *, principal: Principal
+    ) -> SkillSubscription | None:
+        await self._ensure_init()
+        eff = await self._effective_principal(principal)
+        if eff.revoked:
+            return None
+        sub = self._skill_subscriptions.get(subscription_id)
+        if sub is None:
+            return None
+        if not self.policy.can_read_record(
+            eff, wall_side=sub.wall_side, read_acl_groups=sub.read_acl_groups
+        ):
+            return None
+        return clone_model(sub)
+
+    async def list_skill_subscriptions(
+        self,
+        *,
+        principal: Principal | None = None,
+        skill_id: str | None = None,
+        target_type: str | None = None,
+        target_id: str | None = None,
+        active_only: bool = True,
+    ) -> list[SkillSubscription]:
+        await self._ensure_init()
+        eff = await self._effective_principal(principal) if principal is not None else None
+        if eff is not None and eff.revoked:
+            return []
+        norm_skill = skill_id.strip().lower().removeprefix("skill:") if skill_id else None
+        out: list[SkillSubscription] = []
+        for sub in self._skill_subscriptions.values():
+            if norm_skill and sub.skill_id != norm_skill:
+                continue
+            if target_type and sub.target_type != target_type:
+                continue
+            if target_id and sub.target_id != target_id:
+                continue
+            if active_only and not sub.active:
+                continue
+            if eff is not None and not self.policy.can_read_record(
+                eff, wall_side=sub.wall_side, read_acl_groups=sub.read_acl_groups
+            ):
+                continue
+            out.append(clone_model(sub))
+        out.sort(key=lambda s: (s.priority, s.subscription_id))
+        return out
+
+    async def delete_skill_subscription(self, subscription_id: str) -> bool:
+        await self._ensure_init()
+        async with self._lock:
+            removed = self._skill_subscriptions.pop(subscription_id, None)
+            if removed is None:
+                return False
+            self._bump_data_epoch(f"delete_skill_subscription:{subscription_id}", "system")
+            self._persist_meta_sync()
+        return True
 
     # ------------------------------------------------------------------
     # Plane 2: Bitemporal Claims & N-Way Conflicts
@@ -1606,6 +1689,7 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
             "positions": [clone_model(p) for p in self._positions.values()],
             "coverages": [clone_model(c) for c in self._coverages.values()],
             "skill_bindings": [clone_model(sb) for sb in self._skill_bindings.values()],
+            "skill_subscriptions": [clone_model(sub) for sub in self._skill_subscriptions.values()],
             "claims": [clone_model(c) for c in self._claims.values()],
             "conflict_sets": [cs.model_copy(deep=True, update={"claims": []}) for cs in self._conflicts.values()],
             "topics": [clone_model(t) for t in self._topics.values()],
@@ -1630,6 +1714,9 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
             self._coverages = {c.coverage_id: clone_model(c) for c in state.get("coverages", [])}
             self._skill_bindings = {
                 sb.binding_id: clone_model(sb) for sb in state.get("skill_bindings", [])
+            }
+            self._skill_subscriptions = {
+                sub.subscription_id: clone_model(sub) for sub in state.get("skill_subscriptions", [])
             }
             self._claims = {c.claim_id: clone_model(c) for c in state.get("claims", [])}
             self._conflicts = {
