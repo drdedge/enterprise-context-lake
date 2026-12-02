@@ -49,6 +49,7 @@ const NAV_ITEMS: Array<{ key: ViewKey; label: string }> = [
   { key: "home", label: "Home" },
   { key: "table", label: "Table" },
   { key: "graph", label: "Graph" },
+  { key: "skills", label: "Skills" },
   { key: "memory", label: "My Context" },
 ];
 

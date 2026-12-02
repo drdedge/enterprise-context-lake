@@ -487,6 +487,7 @@ class ChangeSetService:
             approval=decision.approval,
             rule_ids=decision.rule_ids,
             approvers=decision.approvers,
+            delegated_approver_groups=decision.delegated_approver_groups,
             min_approvals=decision.min_approvals,
             allow_self_approval=decision.allow_self_approval,
             items=prepared,

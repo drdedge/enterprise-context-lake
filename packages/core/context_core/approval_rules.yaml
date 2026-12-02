@@ -75,8 +75,20 @@ rules:
 
   - id: skill-subscription-request
     description: >-
-      Skills, agents, and non-stewards may propose context subscriptions/pins, which require steward
-      approval (or a future bounded subscription-approval agent within allowed scope).
+      Skills, agents, and non-stewards may propose public-side context subscriptions/pins, which
+      require steward approval or approval by a bounded subscription-approval agent within policy bounds.
+    match:
+      record_types: [skill_subscription]
+      wall_sides: [public_side]
+      author_is_steward: false
+    approval: review
+    approvers: [steward]
+    delegated_approver_groups: [subscription-approval-agents]
+    min_approvals: 1
+
+  - id: skill-subscription-request-private
+    description: >-
+      Private-side / MNPI skill subscription proposals always require a human steward (never delegated).
     match:
       record_types: [skill_subscription]
       author_is_steward: false
