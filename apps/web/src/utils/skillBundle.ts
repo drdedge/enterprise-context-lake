@@ -218,13 +218,13 @@ export function buildFallbackSkillBundle(
           normalizeLf(
             `curl -fsSL "${shellBundleZipUrl}" -o "${zipFilename}" && unzip -o "${zipFilename}" -d .claude/skills/`,
           ),
-          normalizeLf(`claude mcp add --transport http context-lake "${shellMcpUrl}"`),
+          normalizeLf(`claude mcp add --transport http boundmark "${shellMcpUrl}"`),
         ],
         config_snippet: normalizeLf(
           JSON.stringify(
             {
               mcpServers: {
-                "context-lake": {
+                boundmark: {
                   type: "http",
                   url: mcpUrl,
                 },
@@ -248,7 +248,7 @@ export function buildFallbackSkillBundle(
           JSON.stringify(
             {
               mcpServers: {
-                "context-lake": {
+                boundmark: {
                   url: mcpUrl,
                 },
               },
@@ -269,13 +269,13 @@ export function buildFallbackSkillBundle(
         ],
         config_snippet: normalizeLf(
           [
-            "# DeepAgents local skills mount + Context Lake MCP",
+            "# DeepAgents local skills mount + Boundmark MCP",
             `SKILL_URI = ${JSON.stringify(skillUri)}`,
             `MCP_URL = ${JSON.stringify(mcpUrl)}`,
             "",
             "agent_config = {",
             '    "skills": ["/skills/"],',
-            '    "mcp_servers": {"context-lake": {"url": MCP_URL}},',
+            '    "mcp_servers": {"boundmark": {"url": MCP_URL}},',
             "}",
             "",
           ].join("\n"),
@@ -293,7 +293,7 @@ export function buildFallbackSkillBundle(
         config_snippet: normalizeLf(
           [
             `# Skill URI: ${skillUri}`,
-            "[mcp_servers.context_lake]",
+            "[mcp_servers.boundmark]",
             `url = ${JSON.stringify(mcpUrl)}`,
             "",
           ].join("\n"),

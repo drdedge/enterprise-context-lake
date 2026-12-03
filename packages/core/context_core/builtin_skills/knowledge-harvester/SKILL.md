@@ -1,7 +1,7 @@
 ---
 name: knowledge-harvester
 display_name: Knowledge Harvester
-description: Zero-credentials harness skill for inspecting local and internal tools under the caller's own permissions, resolving nuance via interactive Q&A, and submitting grounded knowledge nuggets to Enterprise Context Lake.
+description: Zero-credentials harness skill for inspecting local and internal tools under the caller's own permissions, resolving nuance via interactive Q&A, and submitting grounded knowledge nuggets to Boundmark.
 scope: skill
 wall_side: public_side
 read_acl_groups: ["firm-all"]
@@ -28,21 +28,21 @@ metadata:
 
 ## Zero-Credentials Operating Model
 
-This skill runs **inside your own agent harness** (Claude Code, Cursor, DeepAgents, Codex, or any FastMCP 4.2 client) strictly under **your existing local and internal tool permissions**. Enterprise Context Lake never requests or stores Slack, Notion, GitHub, Snowflake, or observability OAuth app tokens on the server.
+This skill runs **inside your own agent harness** (Claude Code, Cursor, DeepAgents, Codex, or any FastMCP 4.2 client) strictly under **your existing local and internal tool permissions**. Boundmark never requests or stores Slack, Notion, GitHub, Snowflake, or observability OAuth app tokens on the server.
 
 Instead of shipping raw trace databases or broad SaaS credentials into the lake, your harness agent:
 
-1. Reads authoritative context from Enterprise Context Lake.
+1. Reads authoritative context from Boundmark.
 2. Inspects your local workspace, internal tools, and external trace URLs (LangSmith, Langfuse, Phoenix, Braintrust, Datadog, OTel) under your own session.
 3. Distills concrete findings into structured **Knowledge Nuggets**.
 4. Conducts a short interactive Q&A clarification interview with you to resolve ambiguity, conflicts, and information-barrier (`wall_side`) scope.
-5. Submits grounded nuggets back to Enterprise Context Lake as governed ADR-007 `ChangeSet` redlines.
+5. Submits grounded nuggets back to Boundmark as governed ADR-007 `ChangeSet` redlines.
 
 ## Step-by-Step Harvesting Workflow
 
-### Step 1 — Pull Authoritative Enterprise Context Lake State
+### Step 1 — Pull Authoritative Boundmark State
 
-Before flagging a gap or suggesting an edit, read what Enterprise Context Lake already knows for the target domain or skill:
+Before flagging a gap or suggesting an edit, read what Boundmark already knows for the target domain or skill:
 
 - Call MCP `pull_skill_context(skill_id="<target-skill>")` or REST `GET /api/v1/skills/{skill_id}/context` to inspect pinned entities, active claims, directives, conflicts, and section structure.
 - Call MCP `search(query="<topic or entity>")` and `read(entity_id_or_key="<key>")` to verify existing canonical facts, aliases, and `knowledge_item_id`s.
@@ -68,7 +68,7 @@ Assign exactly one canonical `kind` (see `references/nugget-schema.md`):
 
 ### Step 4 — Conduct the Interactive Clarification Interview
 
-Never submit an ambiguous nugget silently. Before posting to Enterprise Context Lake, follow `references/clarification-interview.md` and ask the user concise, targeted questions to confirm:
+Never submit an ambiguous nugget silently. Before posting to Boundmark, follow `references/clarification-interview.md` and ask the user concise, targeted questions to confirm:
 
 1. **Target scope & granularity**: Exact `skill_id`, `knowledge_item_id`, `entity_key`, and `section_id`.
 2. **Bitemporal validity & conflict**: Is this a retroactive correction or effective from a specific `valid_from` date? Does it supersede an older rule?
@@ -76,7 +76,7 @@ Never submit an ambiguous nugget silently. Before posting to Enterprise Context 
 4. **MNPI & `wall_side` safety**: Confirm whether the nugget contains strictly `public_side` information or requires a restricted `wall_side` and `read_acl_groups`.
 5. **Q&A capture**: Record every resolved question and answer in `clarifications[]` (`question`, `answer`, `answered_by`, `answered_at`).
 
-### Step 5 — Submit Grounded Nugget to Enterprise Context Lake
+### Step 5 — Submit Grounded Nugget to Boundmark
 
 Submit the validated payload using one of the supported interfaces (see `references/nugget-schema.md` and `templates/nugget-payload.json`):
 
@@ -84,7 +84,7 @@ Submit the validated payload using one of the supported interfaces (see `referen
 - **MCP Tool**: Call `flag_knowledge_gap(...)` with `kind`, `trace_id`, `trace_url`, `source_platform`, `skill_id` / `knowledge_item_id`, `section_id`, `snippet_excerpt`, `suggested_fix`, `clarifications`, and `auto_propose=True`.
 - **Server-Side Code Mode**: Call `lake.flagKnowledgeGap({...})` with the same structured fields.
 
-After submission, report the returned `nugget_id`, `change_set_id` / `change_id`, `receipt_id`, and `status` to the user so a steward can review and ratify the redline in Enterprise Context Lake.
+After submission, report the returned `nugget_id`, `change_set_id` / `change_id`, `receipt_id`, and `status` to the user so a steward can review and ratify the redline in Boundmark.
 
 ## Security, Privacy & Governance Guardrails
 

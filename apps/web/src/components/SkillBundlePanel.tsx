@@ -225,7 +225,7 @@ export function SkillBundlePanel({
             <p className="text-xs leading-relaxed text-[#D4D4D8]">
               Run this skill locally in your own agent harness (Claude Code,
               Cursor, DeepAgents, or Codex) under your existing local
-              permissions. Context Lake{" "}
+              permissions. Boundmark{" "}
               <strong className="font-medium text-[#FAFAFA]">never</strong>{" "}
               stores or requires Slack, Notion, Snowflake, or GitHub OAuth app
               tokens. Harvested nuggets go through interactive clarification

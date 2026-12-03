@@ -224,7 +224,7 @@ async def test_curator_config_defaults_updates_rbac_wall_clearance_and_headers(
     assert body["config"]["enabled"] is False
     assert body["config"]["interval_minutes"] == 60
     assert body["config"]["wall_sides"] == ["public_side"]
-    assert body["config"]["otlp"]["service_name"] == "enterprise-context-lake-curator"
+    assert body["config"]["otlp"]["service_name"] == "boundmark-curator"
     assert body["scheduler"]["running"] is False
     assert body["otel_sink"]["wall_filter_enforced"] is True
 

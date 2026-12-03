@@ -370,7 +370,7 @@ class ViewportGroundedAgent:
                     "data_epoch": receipt.data_epoch,
                     "policy_epoch": receipt.policy_epoch,
                 },
-                "tags": ["enterprise-context-lake", "viewport-agent"],
+                "tags": ["boundmark", "viewport-agent"],
             }
             if _is_langsmith_enabled():
                 config["run_name"] = f"viewport-agent-{receipt.receipt_id}"
@@ -381,7 +381,7 @@ class ViewportGroundedAgent:
                     [
                         SystemMessage(
                             content=(
-                                "You are the Enterprise Context Lake viewport analyst. Answer strictly from the "
+                                "You are the Boundmark viewport analyst. Answer strictly from the "
                                 "provided caller-authorized context. Cite entities as [entity:<key>], claims as "
                                 "[claim:<id>], and conflicts as [conflict:<id>]. Never fabricate evidence URIs "
                                 "or bypass redacted evidence labels."

@@ -1,4 +1,4 @@
-"""Stdio entrypoint for Enterprise Context Lake FastMCP server (`python -m context_mcp`)."""
+"""Stdio entrypoint for Boundmark FastMCP server (`python -m context_mcp`)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ async def _run_stdio(mode: str, user_id: str, channel_mode: str, actor_mode: str
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Enterprise Context Lake FastMCP stdio server")
+    parser = argparse.ArgumentParser(description="Boundmark — Governed Knowledge Twin for AI Agents (FastMCP stdio server)")
     parser.add_argument(
         "--mode",
         choices=("primitive", "codemode"),

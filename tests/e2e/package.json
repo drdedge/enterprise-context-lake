@@ -2,7 +2,7 @@
   "name": "enterprise-context-lake-e2e",
   "version": "0.1.0",
   "private": true,
-  "description": "Playwright + axe-core WCAG 2.2 AA end-to-end oracle for Enterprise Context Lake",
+  "description": "Playwright + axe-core WCAG 2.2 AA end-to-end oracle for Boundmark — Governed Knowledge Twin for AI Agents",
   "scripts": {
     "test:e2e": "playwright test",
     "install:browsers": "playwright install chromium"

@@ -1,4 +1,4 @@
-"""Coequal storage, retrieval, and policy adapters for Enterprise Context Lake."""
+"""Coequal storage, retrieval, and policy adapters for Boundmark — Governed Knowledge Twin for AI Agents."""
 
 from __future__ import annotations
 

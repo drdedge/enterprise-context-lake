@@ -437,7 +437,7 @@ export function App() {
           role="main"
           className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
         >
-          <h1 className="sr-only">Context Lake — {activeView}</h1>
+          <h1 className="sr-only">Boundmark — {activeView}</h1>
           {isRevoked ? (
             <div
               data-testid="revoked-state"

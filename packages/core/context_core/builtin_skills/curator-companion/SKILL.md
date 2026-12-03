@@ -1,7 +1,7 @@
 ---
 name: curator-companion
 display_name: Curator Companion
-description: Zero-credentials steward skill for triaging incoming knowledge nuggets and ADR-007 ChangeSet redlines, configuring Curator cadence and instructions, and enforcing fail-closed wall-isolated curation in Enterprise Context Lake.
+description: Zero-credentials steward skill for triaging incoming knowledge nuggets and ADR-007 ChangeSet redlines, configuring Curator cadence and instructions, and enforcing fail-closed wall-isolated curation in Boundmark.
 scope: skill
 wall_side: public_side
 read_acl_groups: ["firm-all"]
@@ -27,7 +27,7 @@ metadata:
 
 ## Purpose & Steward Governance Scope
 
-This zero-credentials skill guides human stewards and steward-authorized harness agents through two governed workflows in **Enterprise Context Lake**:
+This zero-credentials skill guides human stewards and steward-authorized harness agents through two governed workflows in **Boundmark**:
 
 1. **Knowledge Nugget & ADR-007 Redline Triage**: Inspect incoming nuggets from external harnesses, verify trace provenance and Q&A clarifications, open missing `ChangeSet` proposals, and ratify or reject redlines without bypassing `approval_rules.yaml`.
 2. **Background Curator Profile & Cadence Operations**: Inspect and configure `CuratorConfig` (cadence, allowed `wall_sides`, custom instructions, model, skills scope, and fail-closed OTel export sink) and trigger single-`wall_side` curation runs safely.

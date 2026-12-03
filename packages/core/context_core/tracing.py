@@ -53,8 +53,8 @@ except ImportError:  # pragma: no cover
     _OTEL_SDK = False
 
 
-TRACER_NAME = "enterprise-context-lake"
-DEFAULT_CURATOR_SERVICE_NAME = "enterprise-context-lake-curator"
+TRACER_NAME = "boundmark"
+DEFAULT_CURATOR_SERVICE_NAME = "boundmark-curator"
 OTLP_HEADER_MASK = "***"
 EXPORTABLE_WALL_SIDE = "public_side"
 WALL_SIDE_ATTR = "context.wall_side"

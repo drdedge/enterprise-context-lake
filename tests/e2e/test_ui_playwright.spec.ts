@@ -147,7 +147,7 @@ async function saveScreenshot(page: Page, filename: string): Promise<void> {
   });
 }
 
-test.describe("Enterprise Context Lake — Oracle 7 Full-Stack E2E", () => {
+test.describe("Boundmark — Oracle 7 Full-Stack E2E", () => {
   test.beforeAll(() => {
     fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
   });

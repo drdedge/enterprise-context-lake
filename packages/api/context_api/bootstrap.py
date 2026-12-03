@@ -1,4 +1,4 @@
-"""Runtime wiring for Enterprise Context Lake (AdapterRegistry, Auth, Uploads, Snapshots, FastMCP)."""
+"""Runtime wiring for Boundmark — Governed Knowledge Twin for AI Agents (AdapterRegistry, Auth, Uploads, Snapshots, FastMCP)."""
 
 from __future__ import annotations
 

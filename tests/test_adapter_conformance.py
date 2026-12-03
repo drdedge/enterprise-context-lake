@@ -794,7 +794,7 @@ async def test_store_knowledge_nugget_curator_config_and_item_epoch_conformance(
         otlp=CuratorOtlpConfig(
             enabled=True,
             otlp_endpoint="https://otel.internal.example/v1/traces",
-            service_name="enterprise-context-lake-curator",
+            service_name="boundmark-curator",
             allow_content=False,
         ),
         updated_by="user:fund-steward",

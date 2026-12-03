@@ -1,6 +1,8 @@
-# Enterprise Context Lake
+# Boundmark
 
-Bitemporal institutional knowledge substrate for investment firms, combining a four-plane ontology (FIBO/GLEIF/OpenFIGI-aligned), fail-closed MNPI information barriers with decoupled claim/evidence redaction, hexagonal swappable stores and retrievers, Zstd-compressed in-RAM SQLite snapshots (`context_sdk`), dual FastMCP surfaces (`/mcp` primitives + `/mcp/codemode` zero-egress Node 24 sandbox), a DeepAgents `BackendProtocol` harness, and a dark obsidian diagnostic workspace.
+**Governed Knowledge Twin for AI Agents**
+
+Bitemporal institutional knowledge substrate for enterprise AI agents, combining a four-plane ontology (FIBO/GLEIF/OpenFIGI-aligned), fail-closed MNPI information barriers with decoupled claim/evidence redaction, hexagonal swappable stores and retrievers, Zstd-compressed in-RAM SQLite snapshots (`context_sdk`), dual FastMCP 4.2 surfaces (`/mcp` primitives + native Skills over MCP + `/mcp/codemode` zero-egress Node 24 sandbox), BYO-Traces knowledge nugget ingestion & zero-credentials harness skills (`knowledge-harvester`, `curator-companion`), a bounded subscription approval agent, configurable Curator cadence + fail-closed OTel sink, a DeepAgents `BackendProtocol` harness, and a dark obsidian diagnostic workspace.
 
 ## Architecture
 
@@ -8,15 +10,15 @@ Bitemporal institutional knowledge substrate for investment firms, combining a f
 flowchart TB
     subgraph Surfaces["Human, App & Agent Surfaces"]
         UI["Minimalist Obsidian Web UI (React + Vite :5173)"]
-        Skills["Server-Hosted Skills (CRM / Reporting / Cash-Flow)"]
-        MCPClient["IDE & Enterprise Agents (Claude Code / Codex / LangGraph)"]
+        Skills["Server-Hosted & Zero-Credentials Harness Skills (CRM / Reporting / Harvester)"]
+        MCPClient["IDE & Enterprise Agents (Claude Code / Cursor / Codex / LangGraph)"]
     end
 
     subgraph Serving["Serving & Agent Layer (FastAPI :8000)"]
         REST["REST, SSE & AX Discovery (/api/v1, /llms.txt, /agents)"]
-        MCPRaw["FastMCP Primitives (/mcp — 9 Typed Tools + Resources)"]
+        MCPRaw["FastMCP 4.2 Primitives & Skills (/mcp — Typed Tools + SEP-2640 Skills + Subscriptions)"]
         MCPCode["Server-Side Code Mode (/mcp/codemode — Node 24 --permission Isolate)"]
-        Agents["DeepAgents ContextLakeBackend + CompositeBackend + Viewport Agent + Curator"]
+        Agents["DeepAgents Backend + Viewport Agent + Bounded Approval Agent + Configurable Curator"]
     end
 
     subgraph Core["Hexagonal Core & Policy (packages/core)"]
@@ -58,6 +60,7 @@ flowchart TB
 - **Hexagonal Dual Adapters & Safe SDK ([ADR-002](docs/adr/ADR-002-hexagonal-ports-and-adapters.md)):** Identical `StorePort` (`SqliteBitemporalStore` & `OkfMarkdownVaultStore`) and `RetrievalPort` (`LexicalManifestRetriever` & `FacetGraphRetriever`) contracts verified by Hypothesis property tests, plus async non-blocking Zstd snapshot compilation (`compression.zstd`) loaded into RAM via `sqlite3.Connection.deserialize()` with ref-counted atomic swaps and strict `pinned_version` isolation.
 - **Zero-Leakage Security & Receipts ([ADR-003](docs/adr/ADR-003-security-mnpi-acls-and-identity.md)):** Fail-closed `wall_side` (`public_side` / `private_side` / `above_the_wall`) barriers, `404` on unauthorized entity lookups, pre-aggregation post-ACL counts, decoupled evidence redaction (`Restricted — Request Access` with URI/excerpt stripped server-side), Entra JWT/JWKS + `>200`-group overage resolution, `401` revocation enforcement, shared-channel/service-actor memory gating, steward RBAC (`403`), TOCTOU `expected_data_epoch` (`409`), and immutable SHA-256 `ContextAssemblyReceipt`s.
 - **Dual FastMCP, Code Mode & DeepAgents ([ADR-004](docs/adr/ADR-004-dual-mcp-codemode-and-agents.md)):** Typed `/mcp` primitives alongside `/mcp/codemode` executing inside a stripped-env Node 24 `--permission --max-old-space-size=64` isolate with allowlisted NDJSON host RPC, anti-SSRF URI checks, query-string secret stripping, and `64 KiB` output caps; DeepAgents `ContextLakeBackend(BackendProtocol)` mounted under `CompositeBackend` (`/knowledge/`, `/skills/`, `/memories/`, `/`) plus zero-LLM SHA-256 staleness diffing and background Curator draft patches.
+- **Skill Context Subscriptions, BYO-Traces Nuggets & Configurable Curator ([ADR-010](docs/adr/ADR-010-skill-subscriptions-push-and-fastmcp-4-2.md)):** Native FastMCP 4.2 Skills over MCP (SEP-2640), SEP-3415-aligned canonical event log, bounded subscription auto-approval agent, BYO-Traces knowledge nugget ingestion (`/api/v1/knowledge/nuggets`), shippable zero-credentials local harness skills (`knowledge-harvester`, `curator-companion`), and a steward-configurable Curator cadence scheduler with a fail-closed `WallSideExportFilter` OTel sink.
 
 ## Windows Quickstart
 
@@ -106,7 +109,7 @@ GEMINI_MODEL=gemini-2.5-flash
 # Only public-side traces are sent; private-side, above-the-wall and unmarked traces never leave.
 # Prompt and response content is stripped unless CONTEXT_TRACE_CONTENT=true.
 LANGSMITH_API_KEY=your-langsmith-api-key
-LANGSMITH_PROJECT=enterprise-context-lake
+LANGSMITH_PROJECT=boundmark
 CONTEXT_TRACING_LANGSMITH=true
 # LangChain callback tracing of public-side model calls (inputs/outputs hidden by default)
 LANGSMITH_TRACING=true

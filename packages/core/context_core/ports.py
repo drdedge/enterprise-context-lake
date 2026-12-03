@@ -1,4 +1,4 @@
-"""Hexagonal port Protocol contracts for Enterprise Context Lake (ADR-002)."""
+"""Hexagonal port Protocol contracts for Boundmark — Governed Knowledge Twin for AI Agents (ADR-002)."""
 
 from __future__ import annotations
 

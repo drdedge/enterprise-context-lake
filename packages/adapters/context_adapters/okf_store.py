@@ -413,7 +413,7 @@ class OkfMarkdownVaultStore(VocabularyStoreMixin):
             written.append(to_posix_path(f"{folder}/_index.md"))
 
         # Root _index.md
-        root_lines = [f"# Enterprise Context Lake Vault Index ({acl_tier} / {wall_side})", ""]
+        root_lines = [f"# Boundmark Vault Index ({acl_tier} / {wall_side})", ""]
         for rel in written:
             root_lines.append(f"- [{rel}]({rel})")
         atomic_write_text(self.vault_dir / "_index.md", "\n".join(root_lines[:_INDEX_MAX_LINES]) + "\n")

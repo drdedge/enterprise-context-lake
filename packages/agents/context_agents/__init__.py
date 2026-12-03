@@ -1,4 +1,4 @@
-"""Enterprise Context Lake DeepAgents backend, Viewport-Grounded Agent, and Background Curator."""
+"""Boundmark (Governed Knowledge Twin for AI Agents) DeepAgents backend, Viewport-Grounded Agent, and Background Curator."""
 
 from context_agents.backends import (
     ContextLakeBackend,
