@@ -149,11 +149,17 @@ class GraphProjectionService:
         # Lineage events per authorized entity (deduplicated)
         lineage_by_id: dict[str, EntityLineageEvent] = {}
         bulk_lineage = getattr(self.store, "list_lineage_events_for", None)
+        bulk_events: list[EntityLineageEvent] | None = None
         if bulk_lineage is not None:
+            try:
+                bulk_events = await bulk_lineage(None, principal=principal)
+            except AttributeError:
+                bulk_events = None
+        if bulk_events is not None:
             # One store call instead of one per entity. Rebuild the per-entity iteration order of the
             # original loop so edge order (and therefore the client's layout) is unchanged.
             events_by_eid: dict[str, list[EntityLineageEvent]] = {}
-            for ev in await bulk_lineage(None, principal=principal):
+            for ev in bulk_events:
                 events_by_eid.setdefault(ev.source_entity_id, []).append(ev)
                 if ev.target_entity_id != ev.source_entity_id:
                     events_by_eid.setdefault(ev.target_entity_id, []).append(ev)

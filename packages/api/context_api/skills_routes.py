@@ -2,25 +2,54 @@
 
 from __future__ import annotations
 
+import io
+import ipaddress
+import json
+import os
+import re
+import zipfile
+from pathlib import PureWindowsPath
 from typing import Any, Literal
+from urllib.parse import quote, urlparse
 
+import yaml
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from context_agents.subscription_approver import (
     BoundedSubscriptionApprovalAgent,
     SubscriptionApprovalBoundsPatch,
 )
+from context_core.builtin_skills import (
+    coerce_include_tools,
+    get_builtin_skill_companion_files,
+    strip_leading_frontmatter,
+)
+from context_core.compression import lf_sha256_text, normalize_lf_text
 from context_core.events import describe_event_catalog
 from context_core.exceptions import AuthorizationError, NotFoundError
 from context_core.models import Principal, SkillSubscriptionInput
-from context_core.skill_context import SkillContextService, SkillPushInput
+from context_core.skill_context import (
+    ResolvedSkill,
+    SkillContextService,
+    SkillPushInput,
+    render_skill_context_files,
+)
 
-from context_api.routes import _current_principal, _get_ctx, _wants_markdown
+from context_api.routes import _current_principal, _get_ctx, _is_steward, _wants_markdown
 
 router = APIRouter(prefix="/api/v1/skills", tags=["skills"])
 events_router = APIRouter(prefix="/api/v1/events", tags=["events"])
+
+_DEFAULT_PUBLIC_BASE_URL = "http://localhost:8000"
+_SAFE_HOST_RE = re.compile(
+    r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+)
+_SAFE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+_DANGEROUS_URL_CHARS = frozenset(' \t\r\n\x00;"\'`$\\|&<>')
+_DETERMINISTIC_ZIP_DT = (2026, 1, 1, 0, 0, 0)
+_RESERVED_COMPANION_ROOTS = frozenset({"skill.md", "_manifest", "manifest.json", "context"})
 
 
 def _skill_service(request: Request) -> SkillContextService:
@@ -36,10 +65,7 @@ def _approval_agent(request: Request) -> BoundedSubscriptionApprovalAgent:
 def _require_steward(principal: Principal) -> None:
     if principal.revoked:
         raise AuthorizationError("Principal is revoked")
-    if not (
-        principal.groups.intersection({"fund-stewards", "compliance-oversight"})
-        or principal.roles.intersection({"fund_steward", "compliance_reviewer", "managing_director"})
-    ):
+    if not _is_steward(principal):
         raise AuthorizationError("Steward role is required to operate or configure the approval agent")
 
 
@@ -69,13 +95,15 @@ async def list_skills(
     out: list[dict[str, Any]] = []
     for sk in skills:
         subs = await svc.list_subscriptions(sk.slug, principal)
+        meta = sk.item.metadata if sk.item else {}
         out.append(
             {
                 "skill_id": sk.slug,
                 "display_name": sk.display_name,
                 "description": sk.description,
                 "wall_side": sk.wall_side.value,
-                "include_tools": list((sk.item.metadata if sk.item else {}).get("include_tools", [])),
+                "zero_credentials": bool(meta.get("zero_credentials", False)),
+                "include_tools": coerce_include_tools(meta.get("include_tools")),
                 "subscription_count": len(subs["subscriptions"]),
                 "pending_proposal_count": len(subs["pending_proposals"]),
                 "resource_uris": subs["resource_uris"],
@@ -169,17 +197,347 @@ async def get_skill_detail(
     if sk is None:
         raise NotFoundError(f"Skill not found: {skill_id}")
     subs = await svc.list_subscriptions(sk.slug, principal)
+    meta = dict(sk.item.metadata) if sk.item is not None else {}
     return {
         "skill_id": sk.slug,
         "display_name": sk.display_name,
         "description": sk.description,
         "wall_side": sk.wall_side.value,
-        "include_tools": list((sk.item.metadata if sk.item else {}).get("include_tools", [])),
+        "zero_credentials": bool(meta.get("zero_credentials", False)),
+        "include_tools": coerce_include_tools(meta.get("include_tools")),
         "body_markdown": sk.item.body_markdown if sk.item is not None else "",
-        "metadata": dict(sk.item.metadata) if sk.item is not None else {},
+        "metadata": meta,
         "resource_uris": subs["resource_uris"],
         "subscriptions": subs["subscriptions"],
         "pending_proposals": subs["pending_proposals"],
+    }
+
+
+def _safe_base_url(request: Request) -> str:
+    """Derive a sanitized ``scheme://host[:port]`` base URL resistant to Host-header injection."""
+    env_url = (os.environ.get("CONTEXT_LAKE_PUBLIC_URL") or "").strip()
+    if env_url:
+        candidate = env_url
+    else:
+        raw_host = request.headers.get("host") or ""
+        if any(ch in _DANGEROUS_URL_CHARS for ch in raw_host):
+            return _DEFAULT_PUBLIC_BASE_URL
+        candidate = str(request.base_url).strip()
+
+    if not candidate or any(ch in _DANGEROUS_URL_CHARS for ch in candidate):
+        return _DEFAULT_PUBLIC_BASE_URL
+
+    try:
+        parsed = urlparse(candidate)
+        port = parsed.port
+    except ValueError:
+        return _DEFAULT_PUBLIC_BASE_URL
+
+    if parsed.scheme not in ("http", "https"):
+        return _DEFAULT_PUBLIC_BASE_URL
+    if parsed.username or parsed.password:
+        return _DEFAULT_PUBLIC_BASE_URL
+
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return _DEFAULT_PUBLIC_BASE_URL
+
+    formatted_host: str
+    if len(host) <= 253 and _SAFE_HOST_RE.match(host):
+        formatted_host = host
+    else:
+        if "%" in host:
+            return _DEFAULT_PUBLIC_BASE_URL
+        try:
+            addr = ipaddress.IPv6Address(host)
+            if addr.scope_id is not None:
+                return _DEFAULT_PUBLIC_BASE_URL
+            formatted_host = f"[{host}]"
+        except ValueError:
+            return _DEFAULT_PUBLIC_BASE_URL
+
+    if port is not None and not (1 <= port <= 65535):
+        return _DEFAULT_PUBLIC_BASE_URL
+
+    return f"{parsed.scheme}://{formatted_host}{f':{port}' if port else ''}"
+
+
+def _sanitize_archive_slug(slug: str) -> str:
+    """Produce a strictly safe archive/filename slug with no dots, slashes, or traversal tokens."""
+    clean = _SAFE_SLUG_RE.sub("-", (slug or "").strip().lower()).strip("-")
+    if not clean or clean in (".", "..") or ".." in clean:
+        return "skill"
+    return clean
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _is_valid_bundle_companion_path(path: str) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    if _has_control_chars(path) or path != path.strip():
+        return False
+    if path.startswith("/") or "\\" in path:
+        return False
+    if PureWindowsPath(path).drive:
+        return False
+    segments = path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return False
+    if segments[0].strip().lower() in _RESERVED_COMPANION_ROOTS:
+        return False
+    return True
+
+
+def _drop_bundle_dir_collisions(files: dict[str, str]) -> dict[str, str]:
+    dir_prefixes: set[str] = set()
+    for rel_path in files:
+        parts = rel_path.split("/")
+        for idx in range(1, len(parts)):
+            dir_prefixes.add("/".join(parts[:idx]))
+    return {k: v for k, v in sorted(files.items()) if k not in dir_prefixes}
+
+
+def _strip_leading_frontmatter_for_bundle(markdown: str) -> str:
+    return strip_leading_frontmatter(markdown)
+
+
+def _synthesize_bundle_skill_md(sk: ResolvedSkill, meta: dict[str, Any]) -> str:
+    """Synthesize LF-normalized Agent Skills SKILL.md with YAML frontmatter + body."""
+    fm_meta: dict[str, Any] = {
+        "include_tools": coerce_include_tools(meta.get("include_tools")),
+    }
+    for key in ("zero_credentials", "harness_bundle", "harness_targets"):
+        if key in meta:
+            fm_meta[key] = meta[key]
+
+    fm: dict[str, Any] = {
+        "name": sk.slug,
+        "display_name": sk.display_name,
+        "description": normalize_lf_text(sk.description).strip()[:1024],
+        "scope": str(meta.get("scope") or "skill"),
+        "wall_side": sk.wall_side.value,
+        "read_acl_groups": [str(g) for g in sk.read_acl_groups],
+        "version": str(meta.get("version") or "1.0.0"),
+        "metadata": fm_meta,
+    }
+    stripped_body = (
+        _strip_leading_frontmatter_for_bundle(sk.item.body_markdown)
+        if sk.item is not None and sk.item.body_markdown.strip()
+        else ""
+    )
+    raw_body = stripped_body or f"# {sk.display_name}\n\n{sk.description}"
+    yaml_header = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).strip()
+    return normalize_lf_text(f"---\n{yaml_header}\n---\n\n{raw_body}\n")
+
+
+def _build_install_guides(slug: str, safe_slug: str, base_url: str) -> dict[str, dict[str, Any]]:
+    url_slug = quote(slug, safe="-_")
+    deepagents_path_literal = json.dumps(f"/skills/{safe_slug}/SKILL.md")
+    return {
+        "claude_code": {
+            "title": "Claude Code",
+            "target_path": f".claude/skills/{safe_slug}/",
+            "commands": [
+                f'mkdir -p .claude/skills && curl -fsSL "{base_url}/api/v1/skills/{url_slug}/bundle?format=zip" -o /tmp/{safe_slug}-skill.zip && unzip -oq /tmp/{safe_slug}-skill.zip -d .claude/skills/',
+                f'claude mcp add --transport http boundmark "{base_url}/mcp"',
+            ],
+            "config_snippet": json.dumps(
+                {
+                    "mcpServers": {
+                        "boundmark": {
+                            "type": "http",
+                            "url": f"{base_url}/mcp",
+                            "headers": {"Authorization": "Bearer ${BOUNDMARK_TOKEN}"},
+                        }
+                    }
+                },
+                indent=2,
+            ),
+        },
+        "cursor": {
+            "title": "Cursor",
+            "target_path": f".cursor/skills/{safe_slug}/",
+            "commands": [
+                f'mkdir -p .cursor/skills && curl -fsSL "{base_url}/api/v1/skills/{url_slug}/bundle?format=zip" -o /tmp/{safe_slug}-skill.zip && unzip -oq /tmp/{safe_slug}-skill.zip -d .cursor/skills/',
+            ],
+            "config_snippet": json.dumps(
+                {
+                    "mcpServers": {
+                        "boundmark": {
+                            "url": f"{base_url}/mcp",
+                            "headers": {"Authorization": "Bearer ${BOUNDMARK_TOKEN}"},
+                        }
+                    }
+                },
+                indent=2,
+            ),
+        },
+        "deepagents": {
+            "title": "DeepAgents",
+            "target_path": f"/skills/{safe_slug}/SKILL.md",
+            "commands": [
+                f"# Mounted automatically at /skills/{safe_slug}/SKILL.md via create_context_composite_backend(store, policy, principal)",
+            ],
+            "config_snippet": (
+                "from context_agents import create_context_composite_backend\n"
+                "backend = create_context_composite_backend(store, policy, principal)\n"
+                f"skill_doc = await backend.aread({deepagents_path_literal})\n"
+            ),
+        },
+        "codex": {
+            "title": "Codex / Generic MCP",
+            "target_path": f".codex/skills/{safe_slug}/",
+            "commands": [
+                f'mkdir -p .codex/skills && curl -fsSL "{base_url}/api/v1/skills/{url_slug}/bundle?format=zip" -o /tmp/{safe_slug}-skill.zip && unzip -oq /tmp/{safe_slug}-skill.zip -d .codex/skills/',
+                f"# Or read natively via FastMCP 4.2 SkillsClientExtension: skill://{safe_slug}/SKILL.md",
+            ],
+            "config_snippet": json.dumps(
+                {
+                    "mcpServers": {
+                        "boundmark": {
+                            "transport": "streamable-http",
+                            "url": f"{base_url}/mcp",
+                            "skill_uri": f"skill://{safe_slug}/SKILL.md",
+                            "headers": {"Authorization": "Bearer ${BOUNDMARK_TOKEN}"},
+                        }
+                    }
+                },
+                indent=2,
+            ),
+        },
+    }
+
+
+@router.get("/{skill_id}/bundle", response_model=None)
+async def get_skill_bundle_endpoint(
+    skill_id: str,
+    request: Request,
+    format: Literal["json", "zip"] = Query(default="json"),
+    principal: Principal = Depends(_current_principal),
+) -> Any:
+    """Download or inspect a caller-authorized skill bundle (JSON with install guides or deterministic ZIP)."""
+    svc = _skill_service(request)
+    sk = await svc.resolve_skill(skill_id, principal)
+    if sk is None:
+        raise NotFoundError(f"Skill not found: {skill_id}")
+
+    slug = sk.slug
+    safe_slug = _sanitize_archive_slug(slug)
+    meta = dict(sk.item.metadata) if sk.item is not None else {}
+    zero_credentials = bool(meta.get("zero_credentials", False))
+    skill_uri = f"skill://{slug}/SKILL.md"
+    skill_md = _synthesize_bundle_skill_md(sk, meta)
+
+    # Prune directory collisions ONLY on companion files before merging reserved SKILL.md / context/* files
+    companion_map: dict[str, str] = {}
+    for rel_path, content in get_builtin_skill_companion_files(slug).items():
+        if not isinstance(rel_path, str) or _has_control_chars(rel_path) or rel_path != rel_path.strip():
+            continue
+        if _is_valid_bundle_companion_path(rel_path):
+            lf_content = normalize_lf_text(str(content))
+            if lf_content and not lf_content.endswith("\n"):
+                lf_content = lf_content + "\n"
+            companion_map[rel_path] = lf_content
+
+    raw_inline = meta.get("companion_files")
+    if isinstance(raw_inline, dict):
+        for raw_path, raw_content in sorted(raw_inline.items(), key=lambda pair: str(pair[0])):
+            if not isinstance(raw_path, str) or not isinstance(raw_content, str):
+                continue
+            if _has_control_chars(raw_path) or raw_path != raw_path.strip():
+                continue
+            if _is_valid_bundle_companion_path(raw_path):
+                lf_content = normalize_lf_text(raw_content)
+                if lf_content and not lf_content.endswith("\n"):
+                    lf_content = lf_content + "\n"
+                companion_map[raw_path] = lf_content
+
+    clean_companions = _drop_bundle_dir_collisions(companion_map)
+
+    file_map: dict[str, str] = {"SKILL.md": skill_md}
+    file_map.update(clean_companions)
+
+    pack = await svc.pull_skill_context(
+        slug,
+        principal,
+        include_skill_md=False,
+        record_receipt=False,
+        tool_or_endpoint="api.skills.bundle",
+    )
+    for rel_path, content in render_skill_context_files(slug, principal, pack).items():
+        file_map[rel_path] = normalize_lf_text(content)
+
+    files_list: list[dict[str, Any]] = []
+    for rel_path, content in sorted(file_map.items()):
+        lf_content = normalize_lf_text(content)
+        files_list.append(
+            {
+                "path": rel_path,
+                "content": lf_content,
+                "sha256": lf_sha256_text(lf_content),
+                "bytes": len(lf_content.encode("utf-8")),
+            }
+        )
+
+    if format == "zip":
+        manifest_obj = {
+            "digest_algorithm": "sha256-lf",
+            "display_name": sk.display_name,
+            "files": [
+                {
+                    "archive_path": f"{safe_slug}/{entry['path']}",
+                    "bytes": entry["bytes"],
+                    "path": entry["path"],
+                    "sha256": entry["sha256"],
+                }
+                for entry in files_list
+            ],
+            "schema_version": "1.0",
+            "skill_id": slug,
+            "skill_uri": skill_uri,
+            "wall_side": sk.wall_side.value,
+            "zero_credentials": zero_credentials,
+        }
+        manifest_json = normalize_lf_text(json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n")
+
+        archive_entries: list[tuple[str, bytes]] = [
+            (f"{safe_slug}/{entry['path']}", entry["content"].encode("utf-8"))
+            for entry in files_list
+        ]
+        archive_entries.append((f"{safe_slug}/manifest.json", manifest_json.encode("utf-8")))
+        archive_entries.sort(key=lambda pair: pair[0])
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for archive_path, raw_bytes in archive_entries:
+                zi = zipfile.ZipInfo(filename=archive_path, date_time=_DETERMINISTIC_ZIP_DT)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o644 << 16
+                zf.writestr(zi, raw_bytes)
+
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_slug}-skill.zip"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    base_url = _safe_base_url(request)
+    return {
+        "skill_id": slug,
+        "display_name": sk.display_name,
+        "description": sk.description,
+        "wall_side": sk.wall_side.value,
+        "zero_credentials": zero_credentials,
+        "skill_uri": skill_uri,
+        "skill_md": skill_md,
+        "files": files_list,
+        "install_guides": _build_install_guides(slug, safe_slug, base_url),
     }
 
 

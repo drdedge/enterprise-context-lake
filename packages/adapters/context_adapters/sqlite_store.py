@@ -30,10 +30,11 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DisconnectionError
-from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, StaticPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from context_core.bitemporal import (
     claim_collision_key,
@@ -43,6 +44,7 @@ from context_core.bitemporal import (
     windows_overlap,
 )
 from context_core.compression import ensure_utc, format_utc, utc_now
+from context_core.concurrency import CrossLoopAsyncLock
 from context_core.exceptions import (
     AuthenticationError,
     NotFoundError,
@@ -61,14 +63,17 @@ from context_core.models import (
     ConflictSet,
     ContextAssemblyReceipt,
     Coverage,
+    CuratorConfig,
     CuratorDraftPatch,
     Entity,
     EntityIdentifier,
     EntityLineageEvent,
     EntityType,
     KnowledgeItem,
+    KnowledgeNugget,
     MemoryRecord,
     MemoryUpsertInput,
+    NuggetClarification,
     PolicyEpochState,
     Position,
     Principal,
@@ -83,6 +88,7 @@ from context_core.models import (
     WatchlistRecord,
     WatchlistUpdateInput,
 )
+from context_core.nuggets import scrub_trace_url
 from context_core.policy import PolicyEngine, sanitize_uri_secrets, wall_allows
 from context_core.vocabulary import VocabTerm, default_terms
 from context_adapters._vocab_common import VocabularyStoreMixin
@@ -369,6 +375,46 @@ t_curator_patches = Table(
     Column("reviewed_at", String(64), nullable=True),
 )
 
+t_knowledge_nuggets = Table(
+    "knowledge_nuggets",
+    metadata,
+    Column("nugget_id", String(128), primary_key=True),
+    Column("kind", String(64), nullable=False, index=True),
+    Column("status", String(32), nullable=False, index=True),
+    Column("title", String(512), nullable=False),
+    Column("trace_id", String(256), nullable=True, index=True),
+    Column("trace_url", Text, nullable=True),
+    Column("source_platform", String(64), nullable=False, index=True),
+    Column("skill_id", String(256), nullable=True, index=True),
+    Column("knowledge_item_id", String(256), nullable=True, index=True),
+    Column("entity_key", String(256), nullable=True, index=True),
+    Column("section_id", String(256), nullable=True),
+    Column("snippet_excerpt", Text, nullable=False),
+    Column("suggested_fix", Text, nullable=False),
+    Column("clarifications_json", Text, nullable=False),
+    Column("tags_json", Text, nullable=False),
+    Column("wall_side", String(32), nullable=False, index=True),
+    Column("read_acl_groups_json", Text, nullable=False),
+    Column("write_acl_groups_json", Text, nullable=False),
+    Column("submitted_by", String(128), nullable=False),
+    Column("agent_id", String(256), nullable=True),
+    Column("run_id", String(256), nullable=True),
+    Column("change_set_id", String(128), nullable=True, index=True),
+    Column("claim_id", String(128), nullable=True),
+    Column("content_sha256", String(128), nullable=False),
+    Column("created_at", String(64), nullable=False),
+    Column("updated_at", String(64), nullable=False),
+)
+
+t_curator_config = Table(
+    "curator_config",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("payload_json", Text, nullable=False),
+    Column("updated_at", String(64), nullable=False),
+    Column("updated_by", String(128), nullable=False),
+)
+
 t_personal_memories = Table(
     "personal_memories",
     metadata,
@@ -457,6 +503,13 @@ def _sqlite_url(db_path: str | Path | None) -> str:
     return f"sqlite+aiosqlite:///{p.as_posix()}"
 
 
+def _safe_close_sqlite_conn(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 _WRITE_SQL = re.compile(
     r"^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[\"\[`]?(\w+)",
     re.IGNORECASE,
@@ -467,18 +520,11 @@ _READ_SQL = re.compile(r"^\s*(?:SELECT|PRAGMA|WITH|EXPLAIN|BEGIN|COMMIT|ROLLBACK
 SCAN_CACHE_TTL_SECONDS = 2.0
 
 
-class _ReleaseHookLock(asyncio.Lock):
-    """asyncio.Lock that runs a callback just before each release (i.e. after a write committed)."""
+class _ReleaseHookLock(CrossLoopAsyncLock):
+    """Loop-agnostic async mutex that runs a callback just before each release (i.e. after a write committed)."""
 
     def __init__(self, on_release: Any) -> None:
-        super().__init__()
-        self._on_release = on_release
-
-    def release(self) -> None:
-        try:
-            self._on_release()
-        finally:
-            super().release()
+        super().__init__(on_release=on_release)
 
 
 class SqliteBitemporalStore(VocabularyStoreMixin):
@@ -493,11 +539,28 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
         repo_root: Path | None = None,
     ) -> None:
         self.db_path = db_path
-        self.database_url = database_url or _sqlite_url(db_path)
+        raw_url = database_url or _sqlite_url(db_path)
         self.policy = policy or PolicyEngine()
         self.repo_root = repo_root or Path(__file__).resolve().parents[3]
-        self._is_sqlite = self.database_url.startswith("sqlite")
-        self._is_memory = ":memory:" in self.database_url
+        self._is_sqlite = raw_url.startswith("sqlite")
+        self._is_memory = self._is_sqlite and (
+            ":memory:" in raw_url or "mode=memory" in raw_url or "vfs=memdb" in raw_url
+        )
+        self._memory_anchor_uri: str | None = None
+        self._memory_anchor_conn: sqlite3.Connection | None = None
+        self._memory_anchor_lock = threading.Lock()
+        self._memory_anchor_finalizer: weakref.finalize | None = None
+        if self._is_memory and ":memory:" in raw_url:
+            # Per-instance named in-memory database via SQLite's built-in `memdb` VFS (SQLite >= 3.36).
+            # Unlike StaticPool (single shared connection -> reset_on_return rollbacks) or cache=shared
+            # (table-level SQLITE_LOCKED that ignores PRAGMA busy_timeout), `vfs=memdb` gives each pooled
+            # connection its own page cache with full ACID isolation, honors PRAGMA busy_timeout=30000,
+            # supports FTS5 and multi-loop NullPool engines, and creates zero disk files.
+            mem_name = f"ecl_mem_{uuid.uuid4().hex}"
+            self._memory_anchor_uri = f"file:/{mem_name}?vfs=memdb"
+            self.database_url = f"sqlite+aiosqlite:///{self._memory_anchor_uri}&uri=true"
+        else:
+            self.database_url = raw_url
 
         self._file_path: str | None = None
         if self._is_sqlite and not self._is_memory:
@@ -506,6 +569,7 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
         # the pool queue are loop-bound). Calls from any other running loop (e.g. the sync bridge in
         # context_agents that does asyncio.run in a worker thread) get their own NullPool engine,
         # which is how every call behaved before pooling.
+        self._engine_lock = threading.Lock()
         self._pooled_engine: AsyncEngine | None = None
         self._pooled_loop: asyncio.AbstractEventLoop | None = None
         self._other_engines: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncEngine] = (
@@ -535,14 +599,25 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
         self._version_lock = threading.Lock()
         self._new_vocab_terms: list[VocabTerm] = []
 
+    def _ensure_memory_anchor(self) -> None:
+        if self._memory_anchor_uri is None:
+            return
+        with self._memory_anchor_lock:
+            if self._memory_anchor_conn is None:
+                conn = sqlite3.connect(
+                    self._memory_anchor_uri,
+                    uri=True,
+                    check_same_thread=False,
+                )
+                self._memory_anchor_conn = conn
+                self._memory_anchor_finalizer = weakref.finalize(self, _safe_close_sqlite_conn, conn)
+
     def _make_engine(self, *, pooled: bool) -> AsyncEngine:
         engine_kwargs: dict[str, Any] = {"future": True}
         if self._is_sqlite:
-            if self._is_memory:
-                engine_kwargs["poolclass"] = StaticPool
-                engine_kwargs["connect_args"] = {"check_same_thread": False}
-            elif pooled:
-                # A small pool: NullPool reopened the database file and started a new aiosqlite
+            self._ensure_memory_anchor()
+            if pooled:
+                # A small pool: NullPool reopened the database and started a new aiosqlite
                 # thread for every query, which dominated request latency. close() disposes it, so
                 # no handle outlives the store (no WinError 32 file locks on Windows).
                 engine_kwargs["poolclass"] = AsyncAdaptedQueuePool
@@ -599,30 +674,26 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
 
     @property
     def _engine(self) -> AsyncEngine:
-        if self._is_memory:
-            # One shared in-memory database: a single StaticPool engine for every caller, as before
-            if self._fallback_engine is None:
-                self._fallback_engine = self._make_engine(pooled=False)
-            return self._fallback_engine
         try:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        if loop is None:
-            if self._fallback_engine is None:
-                self._fallback_engine = self._make_engine(pooled=False)
-            return self._fallback_engine
-        if self._pooled_engine is None or self._pooled_loop is None or self._pooled_loop.is_closed():
-            # First loop to use the store (or the previous owner loop has gone): it owns the pool
-            self._pooled_engine = self._make_engine(pooled=True)
-            self._pooled_loop = loop
-        if loop is self._pooled_loop:
-            return self._pooled_engine
-        engine = self._other_engines.get(loop)
-        if engine is None:
-            engine = self._make_engine(pooled=False)
-            self._other_engines[loop] = engine
-        return engine
+        with self._engine_lock:
+            if loop is None:
+                if self._fallback_engine is None:
+                    self._fallback_engine = self._make_engine(pooled=False)
+                return self._fallback_engine
+            if self._pooled_engine is None or self._pooled_loop is None or self._pooled_loop.is_closed():
+                # First loop to use the store (or the previous owner loop has gone): it owns the pool
+                self._pooled_engine = self._make_engine(pooled=True)
+                self._pooled_loop = loop
+            if loop is self._pooled_loop:
+                return self._pooled_engine
+            engine = self._other_engines.get(loop)
+            if engine is None:
+                engine = self._make_engine(pooled=False)
+                self._other_engines[loop] = engine
+            return engine
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -630,6 +701,7 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
         async with self._write_lock:
             if self._initialized:
                 return
+            self._ensure_memory_anchor()
             async with self._engine.begin() as conn:
                 if self._is_sqlite and not self._is_memory:
                     # DELETE journal avoids lingering -wal/-shm files on Windows teardown; set once at init
@@ -675,21 +747,37 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
             current: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             current = None
-        if self._pooled_engine is not None:
-            if current is not None and current is self._pooled_loop:
-                await self._pooled_engine.dispose()
-            else:
-                # Owned by another (possibly closed) loop: release the handles without awaiting
-                await self._pooled_engine.dispose(close=False)
-            self._pooled_engine = None
-            self._pooled_loop = None
-        for engine in list(self._other_engines.values()):
-            await engine.dispose(close=False)
-        self._other_engines.clear()
-        if self._fallback_engine is not None:
-            await self._fallback_engine.dispose()
-            self._fallback_engine = None
-        self._initialized = False
+        try:
+            with self._engine_lock:
+                pooled_engine = self._pooled_engine
+                pooled_loop = self._pooled_loop
+                other_engines = list(self._other_engines.values())
+                fallback_engine = self._fallback_engine
+                self._pooled_engine = None
+                self._pooled_loop = None
+                self._other_engines.clear()
+                self._fallback_engine = None
+            if pooled_engine is not None:
+                if current is not None and current is pooled_loop:
+                    await pooled_engine.dispose()
+                else:
+                    # Owned by another (possibly closed) loop: release the handles without awaiting
+                    await pooled_engine.dispose(close=False)
+            for engine in other_engines:
+                await engine.dispose(close=False)
+            if fallback_engine is not None:
+                await fallback_engine.dispose()
+        finally:
+            with self._memory_anchor_lock:
+                if self._memory_anchor_finalizer is not None:
+                    self._memory_anchor_finalizer.detach()
+                    self._memory_anchor_finalizer = None
+                if self._memory_anchor_conn is not None:
+                    try:
+                        self._memory_anchor_conn.close()
+                    finally:
+                        self._memory_anchor_conn = None
+            self._initialized = False
 
     def _data_version(self) -> int:
         """SQLite's per-connection change counter for commits made by other connections.
@@ -1325,6 +1413,74 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
             reviewed_by=row.reviewed_by,
             reviewed_at=row.reviewed_at,
         )
+
+    @staticmethod
+    def _row_to_knowledge_nugget(row: Any) -> KnowledgeNugget:
+        clarifications = [
+            NuggetClarification.model_validate(c)
+            for c in json.loads(row.clarifications_json or "[]")
+        ]
+        return KnowledgeNugget(
+            nugget_id=row.nugget_id,
+            kind=row.kind,
+            status=row.status,
+            title=row.title,
+            trace_id=row.trace_id,
+            trace_url=row.trace_url,
+            source_platform=row.source_platform,
+            skill_id=row.skill_id,
+            knowledge_item_id=row.knowledge_item_id,
+            entity_key=row.entity_key,
+            section_id=row.section_id,
+            snippet_excerpt=row.snippet_excerpt,
+            suggested_fix=row.suggested_fix,
+            clarifications=clarifications,
+            tags=json.loads(row.tags_json or "[]"),
+            wall_side=WallSide(row.wall_side),
+            read_acl_groups=json.loads(row.read_acl_groups_json),
+            write_acl_groups=json.loads(row.write_acl_groups_json),
+            submitted_by=row.submitted_by,
+            agent_id=row.agent_id,
+            run_id=row.run_id,
+            change_set_id=row.change_set_id,
+            claim_id=row.claim_id,
+            content_sha256=row.content_sha256,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+
+    @staticmethod
+    def _knowledge_nugget_row(nugget: KnowledgeNugget) -> dict[str, Any]:
+        return {
+            "nugget_id": nugget.nugget_id,
+            "kind": nugget.kind,
+            "status": nugget.status,
+            "title": nugget.title,
+            "trace_id": nugget.trace_id,
+            "trace_url": scrub_trace_url(nugget.trace_url),
+            "source_platform": nugget.source_platform,
+            "skill_id": nugget.skill_id,
+            "knowledge_item_id": nugget.knowledge_item_id,
+            "entity_key": nugget.entity_key,
+            "section_id": nugget.section_id,
+            "snippet_excerpt": nugget.snippet_excerpt,
+            "suggested_fix": nugget.suggested_fix,
+            "clarifications_json": json.dumps(
+                [c.model_dump(mode="json") for c in nugget.clarifications]
+            ),
+            "tags_json": json.dumps(nugget.tags),
+            "wall_side": nugget.wall_side.value,
+            "read_acl_groups_json": json.dumps(nugget.read_acl_groups),
+            "write_acl_groups_json": json.dumps(nugget.write_acl_groups),
+            "submitted_by": nugget.submitted_by,
+            "agent_id": nugget.agent_id,
+            "run_id": nugget.run_id,
+            "change_set_id": nugget.change_set_id,
+            "claim_id": nugget.claim_id,
+            "content_sha256": nugget.content_sha256,
+            "created_at": format_utc(nugget.created_at),
+            "updated_at": format_utc(nugget.updated_at),
+        }
 
     @staticmethod
     def _row_to_memory(row: Any) -> MemoryRecord:
@@ -2772,6 +2928,9 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                     f"{item.display_name} {item.slug}",
                     f"{item.body_markdown} {' '.join(item.topics)} {' '.join(item.related_entities)}",
                 )
+                await self._bump_data_epoch_conn(
+                    conn, reason=f"upsert_knowledge_item:{item.item_id}", actor="system"
+                )
         return item
 
     async def list_knowledge_items(
@@ -2842,6 +3001,173 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                     )
                 )
         return patch
+
+    async def upsert_knowledge_nugget(self, nugget: KnowledgeNugget) -> KnowledgeNugget:
+        await self._ensure_init()
+        clean = clone_model(nugget)
+        if clean.trace_url is not None:
+            clean = clean.model_copy(update={"trace_url": scrub_trace_url(clean.trace_url)})
+        async with self._write_lock:
+            async with self._engine.begin() as conn:
+                await conn.execute(
+                    delete(t_knowledge_nuggets).where(
+                        t_knowledge_nuggets.c.nugget_id == clean.nugget_id
+                    )
+                )
+                await conn.execute(
+                    t_knowledge_nuggets.insert().values(**self._knowledge_nugget_row(clean))
+                )
+                await self._bump_data_epoch_conn(
+                    conn,
+                    reason=f"upsert_knowledge_nugget:{clean.nugget_id}",
+                    actor=clean.submitted_by or "system",
+                )
+        return clean
+
+    async def get_knowledge_nugget_raw(self, nugget_id: str) -> KnowledgeNugget | None:
+        await self._ensure_init()
+        async with self._engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(t_knowledge_nuggets).where(
+                        t_knowledge_nuggets.c.nugget_id == nugget_id
+                    )
+                )
+            ).first()
+        return self._row_to_knowledge_nugget(row) if row is not None else None
+
+    async def get_knowledge_nugget(
+        self, nugget_id: str, *, principal: Principal
+    ) -> KnowledgeNugget | None:
+        await self._ensure_init()
+        eff = await self._effective_principal(principal)
+        if eff.revoked:
+            return None
+        nug = await self.get_knowledge_nugget_raw(nugget_id)
+        if nug is None:
+            return None
+        if not self.policy.can_read_record(
+            eff, wall_side=nug.wall_side, read_acl_groups=nug.read_acl_groups
+        ):
+            return None
+        return nug
+
+    async def list_knowledge_nuggets_raw(
+        self, *, change_set_id: str | None = None
+    ) -> list[KnowledgeNugget]:
+        await self._ensure_init()
+        async with self._engine.connect() as conn:
+            stmt = select(t_knowledge_nuggets)
+            if change_set_id is not None:
+                stmt = stmt.where(t_knowledge_nuggets.c.change_set_id == change_set_id)
+            rows = (await conn.execute(stmt)).fetchall()
+        out = [self._row_to_knowledge_nugget(r) for r in rows]
+        out.sort(key=lambda n: (-n.updated_at.timestamp(), -n.created_at.timestamp(), n.nugget_id))
+        return out
+
+    async def list_knowledge_nuggets(
+        self,
+        *,
+        principal: Principal,
+        status: str | None = None,
+        kind: str | None = None,
+        skill_id: str | None = None,
+        knowledge_item_id: str | None = None,
+        source_platform: str | None = None,
+        wall_side: WallSide | str | None = None,
+        limit: int | None = 200,
+    ) -> list[KnowledgeNugget]:
+        await self._ensure_init()
+        eff = await self._effective_principal(principal)
+        if eff.revoked:
+            return []
+        async with self._engine.connect() as conn:
+            stmt = select(t_knowledge_nuggets)
+            if status and status != "all":
+                stmt = stmt.where(t_knowledge_nuggets.c.status == status)
+            if kind:
+                stmt = stmt.where(t_knowledge_nuggets.c.kind == kind)
+            if skill_id:
+                norm_sk = skill_id.strip().lower().removeprefix("skill:")
+                stmt = stmt.where(t_knowledge_nuggets.c.skill_id == norm_sk)
+            if knowledge_item_id:
+                stmt = stmt.where(
+                    t_knowledge_nuggets.c.knowledge_item_id == knowledge_item_id.strip()
+                )
+            if source_platform:
+                stmt = stmt.where(
+                    t_knowledge_nuggets.c.source_platform == source_platform.strip().lower()
+                )
+            if wall_side is not None:
+                ws_val = wall_side.value if isinstance(wall_side, WallSide) else str(wall_side)
+                stmt = stmt.where(t_knowledge_nuggets.c.wall_side == ws_val)
+            rows = (await conn.execute(stmt)).fetchall()
+        visible = [
+            n
+            for r in rows
+            if self.policy.can_read_record(
+                eff,
+                wall_side=(n := self._row_to_knowledge_nugget(r)).wall_side,
+                read_acl_groups=n.read_acl_groups,
+            )
+        ]
+        visible.sort(
+            key=lambda n: (-n.updated_at.timestamp(), -n.created_at.timestamp(), n.nugget_id)
+        )
+        if limit is not None:
+            return visible[:limit]
+        return visible
+
+    async def get_curator_config(self) -> CuratorConfig:
+        await self._ensure_init()
+        async with self._engine.connect() as conn:
+            row = (
+                await conn.execute(select(t_curator_config).where(t_curator_config.c.id == 1))
+            ).first()
+        if row is None:
+            return CuratorConfig()
+        return CuratorConfig.model_validate_json(row.payload_json)
+
+    async def put_curator_config(self, config: CuratorConfig) -> CuratorConfig:
+        await self._ensure_init()
+        clean = clone_model(config)
+        payload_json = clean.model_dump_json()
+        updated_at = format_utc(clean.updated_at)
+        updated_by = clean.updated_by or "system"
+        async with self._write_lock:
+            async with self._engine.begin() as conn:
+                if self._is_sqlite:
+                    stmt = sqlite_insert(t_curator_config).values(
+                        id=1,
+                        payload_json=payload_json,
+                        updated_at=updated_at,
+                        updated_by=updated_by,
+                    )
+                    stmt = stmt.on_conflict_do_update(
+                        index_elements=[t_curator_config.c.id],
+                        set_={
+                            "payload_json": stmt.excluded.payload_json,
+                            "updated_at": stmt.excluded.updated_at,
+                            "updated_by": stmt.excluded.updated_by,
+                        },
+                    )
+                    await conn.execute(stmt)
+                else:
+                    await conn.execute(delete(t_curator_config).where(t_curator_config.c.id == 1))
+                    await conn.execute(
+                        t_curator_config.insert().values(
+                            id=1,
+                            payload_json=payload_json,
+                            updated_at=updated_at,
+                            updated_by=updated_by,
+                        )
+                    )
+                await self._bump_data_epoch_conn(
+                    conn,
+                    reason="put_curator_config",
+                    actor=updated_by,
+                )
+        return clean
 
     # ------------------------------------------------------------------
     # Personal Memory & Watchlist
@@ -3197,6 +3523,18 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                 curator_patches = [
                     self._row_to_patch(r) for r in (await conn.execute(select(t_curator_patches))).fetchall()
                 ]
+                knowledge_nuggets = [
+                    self._row_to_knowledge_nugget(r)
+                    for r in (await conn.execute(select(t_knowledge_nuggets))).fetchall()
+                ]
+                cfg_row = (
+                    await conn.execute(select(t_curator_config).where(t_curator_config.c.id == 1))
+                ).first()
+                curator_config = (
+                    CuratorConfig.model_validate_json(cfg_row.payload_json)
+                    if cfg_row is not None
+                    else None
+                )
                 memories = [
                     self._row_to_memory(r) for r in (await conn.execute(select(t_personal_memories))).fetchall()
                 ]
@@ -3233,6 +3571,8 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
             "topic_attachments": attachments,
             "knowledge_items": knowledge_items,
             "curator_patches": curator_patches,
+            "knowledge_nuggets": knowledge_nuggets,
+            "curator_config": curator_config,
             "memories": memories,
             "watchlists": watchlists,
             "revoked_principals": revoked_principals,
@@ -3253,6 +3593,8 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                     t_topics,
                     t_knowledge_items,
                     t_curator_patches,
+                    t_knowledge_nuggets,
+                    t_curator_config,
                     t_personal_memories,
                     t_personal_watchlists,
                     t_skill_subscriptions,
@@ -3281,6 +3623,8 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                     t_conflict_set_members,
                     t_topics,
                     t_skill_subscriptions,
+                    t_knowledge_nuggets,
+                    t_curator_config,
                 }
                 pending: dict[Any, dict[tuple[Any, ...], dict[str, Any]]] = {}
                 fts_rows: dict[tuple[str, str], dict[str, Any]] = {}
@@ -3448,6 +3792,27 @@ class SqliteBitemporalStore(VocabularyStoreMixin):
                         created_by=p.created_by,
                         reviewed_by=p.reviewed_by,
                         reviewed_at=format_utc(p.reviewed_at),
+                    )
+                for raw_nug in state.get("knowledge_nuggets", []):
+                    nug = (
+                        raw_nug
+                        if isinstance(raw_nug, KnowledgeNugget)
+                        else KnowledgeNugget.model_validate(raw_nug)
+                    )
+                    _add(t_knowledge_nuggets, **self._knowledge_nugget_row(nug))
+                raw_cfg = state.get("curator_config")
+                if raw_cfg is not None:
+                    cfg = (
+                        raw_cfg
+                        if isinstance(raw_cfg, CuratorConfig)
+                        else CuratorConfig.model_validate(raw_cfg)
+                    )
+                    _add(
+                        t_curator_config,
+                        id=1,
+                        payload_json=cfg.model_dump_json(),
+                        updated_at=format_utc(cfg.updated_at),
+                        updated_by=cfg.updated_by or "system",
                     )
                 for m in state.get("memories", []):
                     _add(

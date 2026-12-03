@@ -304,19 +304,19 @@ def _entity_page(
         ]
         lines += [_claim_row(c) for c, _ in sorted(claims, key=lambda t: (t[0].predicate, t[0].claim_id))]
         lines.append("")
-    lines.append("_Export-only copy. Edit claims in the Context Lake; changes made here are not imported._")
+    lines.append("_Export-only copy. Edit claims in Boundmark; changes made here are not imported._")
     return path, render_markdown({"title": title, "lake": lake}, "\n".join(lines))
 
 
 def _agents_md(groups: tuple[str, ...], release_id: int | None, cut_at: str | None, files: dict[str, HubFileValue]) -> str:
     lines = [
-        "# Enterprise Context Lake",
+        "# Boundmark — Governed Knowledge Twin for AI Agents",
         "",
-        f"Exported from Context Lake release {release_id if release_id is not None else '(working copy)'}"
+        f"Exported from Boundmark release {release_id if release_id is not None else '(working copy)'}"
         + (f", cut at {cut_at}." if cut_at else "."),
         f"Readers: {', '.join(groups)}. Public-side context only.",
         "",
-        "Edits to files under `knowledge/` and to linked skills come back to the lake as proposals that a",
+        "Edits to files under `knowledge/` and to linked skills come back to Boundmark as proposals that a",
         "steward reviews. Entity pages under `entities/` are export-only.",
         "",
         "## Contents",
@@ -352,7 +352,7 @@ def build_export_plan(
                 handle=repo_handle_for_groups(prefix, groups),
                 kind="agent",
                 read_acl_groups=groups,
-                description=f"Enterprise Context Lake public-side context for {', '.join(groups)}",
+                description=f"Boundmark public-side knowledge for {', '.join(groups)}",
             )
             agent_repos[groups] = repo
         return repo

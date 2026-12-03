@@ -1,4 +1,4 @@
-"""Domain and security exception hierarchy for Enterprise Context Lake."""
+"""Domain and security exception hierarchy for Boundmark — Governed Knowledge Twin for AI Agents."""
 
 from __future__ import annotations
 

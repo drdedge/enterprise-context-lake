@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
-from context_core.compression import ensure_utc, to_posix_path, utc_now
+from context_core.compression import ensure_utc, lf_sha256_text, to_posix_path, utc_now
 from context_core.vocabulary import normalize_term_key
 
 
@@ -149,6 +149,19 @@ IngestionChannel = Literal["automated_feed", "manual_upload", "human_authored", 
 TopicKind = Literal["curated_core", "emergent_candidate", "merged_alias"]
 TopicStatus = Literal["active", "proposed", "merged", "archived"]
 KnowledgeKind = Literal["domain_knowledge", "skill_procedure", "data_access_guidance", "page_template"]
+NuggetKind = Literal["correction", "schema_drift", "nuance", "conflict", "workflow_pattern"]
+NuggetStatus = Literal["ingested", "proposed", "ratified", "rejected", "archived"]
+TraceSourcePlatform = Literal[
+    "langsmith",
+    "langfuse",
+    "phoenix",
+    "braintrust",
+    "datadog",
+    "otel",
+    "local_harness",
+    "manual",
+    "other",
+]
 
 GraphLens = Literal[
     "topic",
@@ -799,7 +812,16 @@ class KnowledgeItem(BaseModel):
     @field_validator("source_path")
     @classmethod
     def _norm_path(cls, value: str) -> str:
-        return to_posix_path(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("source_path cannot contain control characters")
+        cleaned = to_posix_path(value.strip())
+        if not cleaned or "://" in cleaned:
+            return cleaned
+        if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"):
+            raise ValueError("source_path must be a relative repository path or URI")
+        if ".." in cleaned.split("/"):
+            raise ValueError("source_path cannot contain '..' path traversal segments")
+        return cleaned
 
     @field_validator("valid_from", "recorded_at", mode="before")
     @classmethod
@@ -865,6 +887,399 @@ class CuratorDraftPatch(BaseModel):
 
 # Alias for ergonomic imports
 CuratorPatch = CuratorDraftPatch
+
+
+class NuggetClarification(BaseModel):
+    """Interactive user Q&A clarification attached to a BYO-Traces knowledge nugget."""
+
+    question: str
+    answer: str
+    answered_by: str | None = None
+    answered_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("question", "answer")
+    @classmethod
+    def _non_empty_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Clarification question and answer must be non-empty")
+        return cleaned
+
+    @field_validator("answered_at", mode="before")
+    @classmethod
+    def _norm_answered_at(cls, value: Any) -> datetime:
+        return ensure_utc(value) or utc_now()
+
+
+class KnowledgeNugget(BaseModel):
+    """Distilled BYO-Traces knowledge nugget routed into ADR-007 ChangeSet redlines."""
+
+    nugget_id: str
+    kind: NuggetKind = "correction"
+    status: NuggetStatus = "ingested"
+    title: str = ""
+    trace_id: str | None = None
+    trace_url: str | None = None
+    source_platform: TraceSourcePlatform = "manual"
+    skill_id: str | None = None
+    knowledge_item_id: str | None = None
+    entity_key: str | None = None
+    section_id: str | None = None
+    snippet_excerpt: str
+    suggested_fix: str
+    clarifications: list[NuggetClarification] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    wall_side: WallSide = WallSide.public_side
+    read_acl_groups: list[str] = Field(default_factory=lambda: ["firm-all"])
+    write_acl_groups: list[str] = Field(default_factory=lambda: ["fund-stewards"])
+    submitted_by: str = "system"
+    agent_id: str | None = None
+    run_id: str | None = None
+    change_set_id: str | None = None
+    claim_id: str | None = None
+    content_sha256: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("source_platform", mode="before")
+    @classmethod
+    def _norm_source_platform(cls, value: Any) -> str:
+        if value is None:
+            return "manual"
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or "manual"
+        return str(value).strip().lower() or "manual"
+
+    @field_validator("skill_id", mode="before")
+    @classmethod
+    def _norm_skill_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        if cleaned.startswith("skill:"):
+            cleaned = cleaned[len("skill:") :].strip()
+        return cleaned or None
+
+    @field_validator("entity_key", mode="before")
+    @classmethod
+    def _norm_entity_key(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        return cleaned or None
+
+    @field_validator("knowledge_item_id", mode="before")
+    @classmethod
+    def _norm_knowledge_item_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if cleaned.lower().startswith("kf:"):
+            suffix = cleaned[3:].strip()
+            return f"kf:{suffix}" if suffix else None
+        return cleaned or None
+
+    @field_validator("section_id", "trace_id", mode="before")
+    @classmethod
+    def _norm_opt_str(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_tags(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(str(t).strip() for t in value if str(t).strip()))
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def _norm_dts(cls, value: Any) -> datetime:
+        return ensure_utc(value) or utc_now()
+
+    @model_validator(mode="after")
+    def _ensure_content_sha256(self) -> KnowledgeNugget:
+        if not self.content_sha256:
+            self.content_sha256 = lf_sha256_text(f"{self.snippet_excerpt}\n---\n{self.suggested_fix}")
+        return self
+
+
+class KnowledgeNuggetCreateInput(BaseModel):
+    """Input payload for POST /api/v1/knowledge/nuggets and MCP BYO-Traces ingestion."""
+
+    kind: NuggetKind = "correction"
+    title: str | None = None
+    trace_id: str | None = None
+    trace_url: str | None = None
+    source_platform: TraceSourcePlatform | None = None
+    skill_id: str | None = None
+    knowledge_item_id: str | None = None
+    entity_key: str | None = None
+    section_id: str | None = None
+    snippet_excerpt: str
+    suggested_fix: str
+    clarifications: list[NuggetClarification] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    wall_side: WallSide | None = None
+    read_acl_groups: list[str] | None = None
+    write_acl_groups: list[str] | None = None
+    auto_propose: bool = True
+
+    @field_validator("snippet_excerpt", "suggested_fix")
+    @classmethod
+    def _require_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must be non-empty")
+        return cleaned
+
+    @field_validator("source_platform", mode="before")
+    @classmethod
+    def _norm_opt_platform(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        return cleaned or None
+
+    @field_validator("skill_id", mode="before")
+    @classmethod
+    def _norm_skill_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        if cleaned.startswith("skill:"):
+            cleaned = cleaned[len("skill:") :].strip()
+        return cleaned or None
+
+    @field_validator("entity_key", mode="before")
+    @classmethod
+    def _norm_entity_key(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        return cleaned or None
+
+    @field_validator("knowledge_item_id", mode="before")
+    @classmethod
+    def _norm_knowledge_item_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if cleaned.lower().startswith("kf:"):
+            suffix = cleaned[3:].strip()
+            return f"kf:{suffix}" if suffix else None
+        return cleaned or None
+
+    @field_validator("trace_id", mode="before")
+    @classmethod
+    def _norm_opt_str(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("section_id", mode="before")
+    @classmethod
+    def _norm_section_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        raw = str(value)
+        # Collapse line breaks / control chars and strip leading Markdown heading '#' markers
+        sanitized = "".join(" " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in raw)
+        sanitized = " ".join(sanitized.split()).lstrip("#").strip()
+        return sanitized or None
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_tags(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(str(t).strip() for t in value if str(t).strip()))
+
+
+class CuratorOtlpConfig(BaseModel):
+    """Fail-closed OTLP trace sink configuration for the background curator."""
+
+    enabled: bool = False
+    otlp_endpoint: str | None = None
+    service_name: str = "boundmark-curator"
+    allow_content: bool = False
+    headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("otlp_endpoint", mode="before")
+    @classmethod
+    def _norm_endpoint(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("service_name", mode="before")
+    @classmethod
+    def _norm_service_name(cls, value: Any) -> str:
+        if value is None:
+            return "boundmark-curator"
+        cleaned = str(value).strip()
+        return cleaned or "boundmark-curator"
+
+
+class CuratorOtlpConfigPatch(BaseModel):
+    """Partial update payload for CuratorOtlpConfig (preserves model_fields_set for null clearing)."""
+
+    enabled: bool | None = None
+    otlp_endpoint: str | None = None
+    service_name: str | None = None
+    allow_content: bool | None = None
+    headers: dict[str, str] | None = None
+
+    @field_validator("otlp_endpoint", mode="before")
+    @classmethod
+    def _norm_endpoint(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+
+class CuratorConfig(BaseModel):
+    """User-configurable curator profile, opt-in scheduler cadence, and fail-closed OTel sink."""
+
+    enabled: bool = False
+    interval_minutes: int = Field(default=60, ge=1, le=10080)
+    wall_sides: list[WallSide] = Field(default_factory=lambda: [WallSide.public_side])
+    instructions: str = (
+        "Prioritize actionable corrections, schema drift, and stale evidence into concise Markdown redlines."
+    )
+    model: str = "deterministic"
+    model_boundary: Literal["internal", "external"] = "external"
+    skills: list[str] = Field(default_factory=list)
+    target_knowledge_kinds: list[KnowledgeKind] = Field(
+        default_factory=lambda: ["skill_procedure", "data_access_guidance", "domain_knowledge"]
+    )
+    create_change_sets: bool = True
+    otlp: CuratorOtlpConfig = Field(default_factory=CuratorOtlpConfig)
+    updated_at: datetime = Field(default_factory=utc_now)
+    updated_by: str = "system"
+
+    @field_validator("interval_minutes", mode="before")
+    @classmethod
+    def _reject_bool_interval(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("interval_minutes must be an integer, not a boolean")
+        return value
+
+    @field_validator("wall_sides")
+    @classmethod
+    def _dedup_wall_sides(cls, value: list[WallSide]) -> list[WallSide]:
+        deduped = list(dict.fromkeys(value))
+        if not deduped:
+            raise ValueError("wall_sides must contain at least one wall_side")
+        return deduped
+
+    @field_validator("skills")
+    @classmethod
+    def _norm_skills(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in value:
+            s = str(raw).strip().lower()
+            if s.startswith("skill:"):
+                s = s[len("skill:") :]
+            if s and s not in out:
+                out.append(s)
+        return out
+
+    @field_validator("target_knowledge_kinds")
+    @classmethod
+    def _dedup_kinds(cls, value: list[KnowledgeKind]) -> list[KnowledgeKind]:
+        return list(dict.fromkeys(value))
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def _norm_updated_at(cls, value: Any) -> datetime:
+        return ensure_utc(value) or utc_now()
+
+
+class CuratorConfigPatch(BaseModel):
+    """Partial update payload for PUT /api/v1/curator/config (supports nested otlp or flat shorthands)."""
+
+    enabled: bool | None = None
+    interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+    wall_sides: list[WallSide] | None = None
+    instructions: str | None = None
+    model: str | None = None
+    model_boundary: Literal["internal", "external"] | None = None
+    skills: list[str] | None = None
+    target_knowledge_kinds: list[KnowledgeKind] | None = None
+    create_change_sets: bool | None = None
+    otlp: CuratorOtlpConfigPatch | None = None
+    # Flat OTLP shorthands
+    otlp_enabled: bool | None = None
+    otlp_endpoint: str | None = None
+    service_name: str | None = None
+    allow_content: bool | None = None
+    otlp_headers: dict[str, str] | None = None
+
+    @field_validator("interval_minutes", mode="before")
+    @classmethod
+    def _reject_bool_interval(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("interval_minutes must be an integer, not a boolean")
+        return value
+
+    @field_validator("wall_sides")
+    @classmethod
+    def _dedup_wall_sides(cls, value: list[WallSide] | None) -> list[WallSide] | None:
+        if value is None:
+            return None
+        deduped = list(dict.fromkeys(value))
+        if not deduped:
+            raise ValueError("wall_sides must contain at least one wall_side")
+        return deduped
+
+    @field_validator("skills")
+    @classmethod
+    def _norm_skills(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        out: list[str] = []
+        for raw in value:
+            s = str(raw).strip().lower()
+            if s.startswith("skill:"):
+                s = s[len("skill:") :]
+            if s and s not in out:
+                out.append(s)
+        return out
+
+    @field_validator("target_knowledge_kinds")
+    @classmethod
+    def _dedup_kinds(cls, value: list[KnowledgeKind] | None) -> list[KnowledgeKind] | None:
+        if value is None:
+            return None
+        return list(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def _merge_flat_otlp(self) -> CuratorConfigPatch:
+        flat_map = (
+            ("otlp_enabled", "enabled"),
+            ("otlp_endpoint", "otlp_endpoint"),
+            ("service_name", "service_name"),
+            ("allow_content", "allow_content"),
+            ("otlp_headers", "headers"),
+        )
+        present = [(flat_k, nested_k) for flat_k, nested_k in flat_map if flat_k in self.model_fields_set]
+        if not present:
+            return self
+        base_data: dict[str, Any] = {}
+        if self.otlp is not None:
+            for k in self.otlp.model_fields_set:
+                base_data[k] = getattr(self.otlp, k)
+        for flat_k, nested_k in present:
+            val = getattr(self, flat_k)
+            if nested_k not in base_data:
+                base_data[nested_k] = val
+        merged = CuratorOtlpConfigPatch.model_validate(base_data)
+        self.otlp = merged
+        object.__setattr__(self, "__pydantic_fields_set__", set(self.model_fields_set) | {"otlp"})
+        return self
 
 
 # ---------------------------------------------------------------------------

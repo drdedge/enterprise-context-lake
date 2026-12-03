@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "boundmark": {
+      "transport": "streamable-http",
+      "url": "http://localhost:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BOUNDMARK_TOKEN}"
+      },
+      "skill_uri": "skill://knowledge-harvester/SKILL.md"
+    },
+    "boundmark-codemode": {
+      "transport": "streamable-http",
+      "url": "http://localhost:8000/mcp/codemode",
+      "headers": {
+        "Authorization": "Bearer ${BOUNDMARK_TOKEN}"
+      }
+    }
+  }
+}

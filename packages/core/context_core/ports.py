@@ -1,4 +1,4 @@
-"""Hexagonal port Protocol contracts for Enterprise Context Lake (ADR-002)."""
+"""Hexagonal port Protocol contracts for Boundmark — Governed Knowledge Twin for AI Agents (ADR-002)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from context_core.models import (
     ContextBundle,
     ContextBundleQuery,
     Coverage,
+    CuratorConfig,
     CuratorDraftPatch,
     Entity,
     EntityIdentifier,
@@ -24,6 +25,7 @@ from context_core.models import (
     GraphPayload,
     ImpactGraphPayload,
     KnowledgeItem,
+    KnowledgeNugget,
     MemoryRecord,
     MemoryUpsertInput,
     PolicyEpochState,
@@ -38,6 +40,7 @@ from context_core.models import (
     Topic,
     TopicAttachment,
     TopicPatchInput,
+    WallSide,
     WatchlistRecord,
     WatchlistUpdateInput,
 )
@@ -201,6 +204,24 @@ class StorePort(Protocol):
         self, *, principal: Principal, status: str = "pending_steward_review"
     ) -> list[CuratorDraftPatch]: ...
     async def save_curator_patch(self, patch: CuratorDraftPatch) -> CuratorDraftPatch: ...
+    async def upsert_knowledge_nugget(self, nugget: KnowledgeNugget) -> KnowledgeNugget: ...
+    async def get_knowledge_nugget(
+        self, nugget_id: str, *, principal: Principal
+    ) -> KnowledgeNugget | None: ...
+    async def list_knowledge_nuggets(
+        self,
+        *,
+        principal: Principal,
+        status: str | None = None,
+        kind: str | None = None,
+        skill_id: str | None = None,
+        knowledge_item_id: str | None = None,
+        source_platform: str | None = None,
+        wall_side: WallSide | str | None = None,
+        limit: int | None = 200,
+    ) -> list[KnowledgeNugget]: ...
+    async def get_curator_config(self) -> CuratorConfig: ...
+    async def put_curator_config(self, config: CuratorConfig) -> CuratorConfig: ...
     async def upsert_memory(self, record: MemoryUpsertInput, *, principal: Principal) -> MemoryRecord: ...
     async def get_memory(self, memory_id: str, *, principal: Principal) -> MemoryRecord | None: ...
     async def list_memories(

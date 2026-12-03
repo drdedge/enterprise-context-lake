@@ -25,7 +25,7 @@ from context_core.events import (
 )
 from context_core.exceptions import AuthorizationError, ValidationError
 from context_core.models import Principal, WallSide
-from context_core.policy import PolicyEngine, validate_no_ssrf
+from context_core.policy import PolicyEngine, strip_uri_userinfo, validate_no_ssrf
 
 from context_mcp.runtime import LakeRuntime
 from context_mcp.skill_provider import get_skill_service
@@ -68,14 +68,24 @@ def validate_webhook_target(
     if not cleaned:
         raise ValidationError("Webhook URL is required")
 
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise ValidationError(f"Malformed webhook URL: {exc}") from exc
     if parsed.scheme.lower() != "https":
         raise ValidationError("SEP-3415 webhook target must use https://")
+
+    cleaned = strip_uri_userinfo(cleaned) or ""
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise ValidationError(f"Malformed webhook URL: {exc}") from exc
     if not parsed.hostname:
         raise ValidationError("SEP-3415 webhook target must include a valid hostname")
 
-    # Enforce ADR-003 SSRF check (blocks loopback, link-local, RFC1918/metadata IPs, etc.)
-    validate_no_ssrf(cleaned)
+    # Enforce ADR-003 SSRF check + secret scrubbing (blocks loopback, link-local, RFC1918/metadata IPs, etc.)
+    scrubbed = validate_no_ssrf(cleaned)
+    assert scrubbed is not None
 
     hosts = {
         h.strip().lower()
@@ -90,7 +100,7 @@ def validate_webhook_target(
     hostname = parsed.hostname.lower()
     if hostname not in hosts:
         raise AuthorizationError(f"Webhook host '{hostname}' is not in the configured allowlist")
-    return cleaned
+    return scrubbed
 
 
 def authorize_event_envelope_for_principal(

@@ -209,7 +209,7 @@ def _build_read_result(content: str, *, offset: int = 0, limit: int = 2000, modi
 
 
 class ContextLakeBackend(BackendProtocol):
-    """Real DeepAgents BackendProtocol projecting authorized Context Lake namespaces as virtual files.
+    """Real DeepAgents BackendProtocol projecting authorized Boundmark namespaces as virtual files.
 
     Mount topology (ADR-004 §2):
     - `/knowledge/` -> read-only authorized entities, claims (evidence-redacted), SKOS topics, data access guidance

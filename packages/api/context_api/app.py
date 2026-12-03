@@ -26,6 +26,8 @@ from context_api.versioning_routes import AttributionMiddleware
 from context_api.versioning_routes import router as versioning_router
 from context_api.vocabulary_routes import router as vocabulary_router
 from context_api.context_hub_routes import router as context_hub_router
+from context_api.curator_routes import router as curator_router
+from context_api.nuggets_routes import router as nuggets_router
 from context_api.skills_routes import events_router as lake_events_router
 from context_api.skills_routes import router as skills_router
 from context_api.wiki_routes import router as wiki_router
@@ -48,7 +50,7 @@ def create_app(
     compile_initial_snapshots: bool = True,
     ephemeral: bool = False,
 ) -> FastAPI:
-    """Create the configured Enterprise Context Lake FastAPI application (OpenAPI 3.1)."""
+    """Create the configured Boundmark FastAPI application (OpenAPI 3.1)."""
     ctx = runtime or build_runtime_context_sync(
         repo_root=repo_root,
         db_path=db_path,
@@ -84,12 +86,12 @@ def create_app(
                 await ctx.close()
 
     app = FastAPI(
-        title="Enterprise Context Lake",
+        title="Boundmark",
         version="0.1.0",
         description=(
-            "Bitemporal institutional knowledge substrate with fail-closed MNPI wall barriers, "
-            "decoupled claim/evidence ACLs, N-way conflicts, dual FastMCP + Server-Side Code Mode, "
-            "and DeepAgents harness."
+            "Boundmark — Governed Knowledge Twin for AI Agents: bitemporal institutional knowledge substrate "
+            "with fail-closed MNPI wall barriers, decoupled claim/evidence ACLs, N-way conflicts, "
+            "dual FastMCP + Server-Side Code Mode, and DeepAgents harness."
         ),
         lifespan=lifespan,
     )
@@ -149,6 +151,8 @@ def create_app(
     app.include_router(wiki_router)
     app.include_router(skills_router)
     app.include_router(lake_events_router)
+    app.include_router(nuggets_router)
+    app.include_router(curator_router)
     app.add_middleware(AttributionMiddleware)
 
     # Mount /mcp/codemode BEFORE /mcp so prefix routing resolves unambiguously.

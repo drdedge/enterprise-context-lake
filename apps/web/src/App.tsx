@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ShieldOff } from "lucide-react";
 import { api, ApiError } from "./api/client";
 import { CommandPalette } from "./components/CommandPalette";
+import { CuratorView } from "./components/CuratorView";
 import { GraphView } from "./components/GraphView";
 import { Header } from "./components/Header";
 import { HomeView } from "./components/HomeView";
@@ -32,7 +33,14 @@ import { FALLBACK_PERSONAS, TEMPORAL_SNAPSHOTS } from "./utils/platform";
 function getInitialView(): ViewKey {
   const params = new URLSearchParams(window.location.search);
   const v = params.get("view");
-  if (v === "home" || v === "table" || v === "graph" || v === "skills" || v === "memory") {
+  if (
+    v === "home" ||
+    v === "table" ||
+    v === "graph" ||
+    v === "skills" ||
+    v === "curator" ||
+    v === "memory"
+  ) {
     return v;
   }
   return "home";
@@ -322,6 +330,11 @@ export function App() {
       es.addEventListener("conflict_resolved", bump);
       es.addEventListener("snapshot_published", bump);
       es.addEventListener("skill_context_changed", bump);
+      es.addEventListener("nugget_ingested", bump);
+      es.addEventListener("nugget_triaged", bump);
+      es.addEventListener("curator_run_completed", bump);
+      es.addEventListener("curator_config_updated", bump);
+      es.addEventListener("channel_moved", bump);
     } catch {
       // SSE optional in static preview
     }
@@ -424,7 +437,7 @@ export function App() {
           role="main"
           className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
         >
-          <h1 className="sr-only">Context Lake — {activeView}</h1>
+          <h1 className="sr-only">Boundmark — {activeView}</h1>
           {isRevoked ? (
             <div
               data-testid="revoked-state"
@@ -499,6 +512,17 @@ export function App() {
               topics={topics}
               dataEpoch={dataEpoch}
               onSelectEntity={handleSelectEntity}
+              onMutated={handleMutated}
+              onNavigateView={setActiveView}
+            />
+          ) : activeView === "curator" ? (
+            <CuratorView
+              auth={auth}
+              me={me}
+              adapters={adapters}
+              dataEpoch={dataEpoch}
+              onSelectEntity={handleSelectEntity}
+              onNavigateView={setActiveView}
               onMutated={handleMutated}
             />
           ) : (

@@ -376,7 +376,7 @@ def run_playwright_oracle(
 
 def render_markdown_summary(summary: dict[str, Any]) -> str:
     lines = [
-        "# Enterprise Context Lake — Verification Summary",
+        "# Boundmark — Verification Summary",
         "",
         f"- **Timestamp (UTC):** `{summary['timestamp']}`",
         f"- **Offline Mode:** `{summary['offline_mode']}` (zero external LLM keys)",
@@ -418,7 +418,7 @@ def render_markdown_summary(summary: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run all 8 Enterprise Context Lake verification oracles.")
+    parser = argparse.ArgumentParser(description="Run all 8 Boundmark verification oracles.")
     parser.add_argument(
         "--oracles",
         default="1,2,3,4,5,6,7",

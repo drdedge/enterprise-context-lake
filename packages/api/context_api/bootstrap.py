@@ -1,4 +1,4 @@
-"""Runtime wiring for Enterprise Context Lake (AdapterRegistry, Auth, Uploads, Snapshots, FastMCP)."""
+"""Runtime wiring for Boundmark — Governed Knowledge Twin for AI Agents (AdapterRegistry, Auth, Uploads, Snapshots, FastMCP)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,12 @@ from context_adapters import create_default_registry
 from context_core.models import ActorMode, ChannelMode
 from context_core.policy import PolicyEngine, PrincipalDirectory
 from context_core.registry import AdapterRegistry, LlmMode
+from context_core.nuggets import KnowledgeNuggetService
 from context_core.seeder import seed_store_from_fixtures
 from context_core.skill_context import SkillContextService
+from context_core.tracing import configure_dynamic_otlp_sink, get_dynamic_otlp_sink
 from context_core.wiki import WikiService
+from context_agents.curator_scheduler import CuratorScheduler
 from context_agents.subscription_approver import BoundedSubscriptionApprovalAgent
 from context_agents.wiki_narrators import narrators_from_env
 from context_mcp.runtime import LakeRuntime
@@ -79,7 +82,10 @@ class AppRuntimeContext:
     mcp_runtime: LakeRuntime
     wiki: Any = None
     skills: Any = None
+    nuggets: Any = None
     subscription_approver: Any = None
+    otel_sink: Any = None
+    curator_scheduler: Any = None
     bundle_cache: TTLCache[Any, Any] = field(default_factory=lambda: TTLCache(maxsize=256, ttl=300.0))
     seed_fixtures: bool = True
     compile_initial_snapshots: bool = True
@@ -97,9 +103,24 @@ class AppRuntimeContext:
                 await self.registry.snapshots.compile_and_publish("firm-all", "public_side")
             except Exception:
                 pass
+        cfg = await self.registry.store.get_curator_config()
+        if self.otel_sink is not None:
+            configure_dynamic_otlp_sink(cfg.otlp, reset_counters=True)
+        if self.curator_scheduler is not None:
+            await self.curator_scheduler.reconfigure(cfg)
         self._initialized = True
 
     async def close(self) -> None:
+        if self.curator_scheduler is not None:
+            try:
+                await self.curator_scheduler.stop()
+            except Exception:
+                pass
+        if self.otel_sink is not None:
+            try:
+                self.otel_sink.disable()
+            except Exception:
+                pass
         self.events.clear()
         self.bundle_cache.clear()
         if self.registry.snapshots is not None and hasattr(self.registry.snapshots, "close"):
@@ -257,6 +278,13 @@ def build_runtime_context_sync(
         get_event_log=lambda: getattr(registry, "event_log", None),
     )
 
+    nuggets = KnowledgeNuggetService(
+        get_store=lambda: registry.store,
+        get_policy=lambda: registry.policy,
+        get_versions=lambda: getattr(registry, "versions", None),
+        get_skills=lambda: skills,
+    )
+
     def _on_skill_sse(uris: list[str], list_changed: bool) -> None:
         events.publish(
             "skill_context_changed",
@@ -274,6 +302,36 @@ def build_runtime_context_sync(
     )
     skills.register_event_hook(subscription_approver.on_lake_event)
 
+    bundle_cache: TTLCache[Any, Any] = TTLCache(maxsize=256, ttl=300.0)
+    otel_sink = get_dynamic_otlp_sink()
+
+    async def _on_curator_pass_completed(pass_result: Any) -> None:
+        if (
+            pass_result.created_patches
+            or pass_result.created_change_sets
+            or pass_result.processed_nugget_ids
+        ):
+            bundle_cache.clear()
+        try:
+            epochs = await registry.store.get_epochs()
+            events.publish(
+                "curator_run_completed",
+                {"passes_count": 1, "data_epoch": epochs.data_epoch},
+            )
+        except Exception:
+            pass
+
+    curator_scheduler = CuratorScheduler(
+        get_store=lambda: registry.store,
+        get_policy=lambda: registry.policy,
+        get_versions=lambda: getattr(registry, "versions", None),
+        get_skills=lambda: skills,
+        get_nuggets=lambda: nuggets,
+        get_llm_mode=lambda: registry.llm_mode,
+        repo_root=root,
+        on_pass_completed=_on_curator_pass_completed,
+    )
+
     mcp_runtime = LakeRuntime(
         get_store=lambda: registry.store,
         get_retrieval=lambda: registry.retrieval,
@@ -285,7 +343,10 @@ def build_runtime_context_sync(
         extra={
             "wiki": wiki,
             "skills": skills,
+            "nuggets": nuggets,
             "subscription_approver": subscription_approver,
+            "otel_sink": otel_sink,
+            "curator_scheduler": curator_scheduler,
             "versions": lambda: getattr(registry, "versions", None),
             "event_log": lambda: getattr(registry, "event_log", None),
         },
@@ -301,7 +362,11 @@ def build_runtime_context_sync(
         mcp_runtime=mcp_runtime,
         wiki=wiki,
         skills=skills,
+        nuggets=nuggets,
         subscription_approver=subscription_approver,
+        otel_sink=otel_sink,
+        curator_scheduler=curator_scheduler,
+        bundle_cache=bundle_cache,
         seed_fixtures=seed_fixtures,
         compile_initial_snapshots=compile_initial_snapshots,
         _temp_dir=temp_dir_obj,

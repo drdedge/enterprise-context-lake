@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "enterprise-context-lake"
 version = "0.1.0"
-description = "Enterprise Context Lake — bitemporal institutional knowledge substrate, hexagonal adapters, dual FastMCP/Code Mode, DeepAgents harness, and diagnostic workspace"
+description = "Boundmark — Governed Knowledge Twin for AI Agents: bitemporal institutional knowledge substrate, hexagonal adapters, dual FastMCP/Code Mode, DeepAgents harness, and diagnostic workspace"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -58,7 +58,13 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-context_core = ["*.yaml"]
+context_core = [
+    "*.yaml",
+    "builtin_skills/**/*",
+    "builtin_skills/*/*.md",
+    "builtin_skills/*/*/*.md",
+    "builtin_skills/*/*/*.json",
+]
 
 [tool.setuptools.package-dir]
 context_core = "packages/core/context_core"

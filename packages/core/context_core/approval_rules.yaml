@@ -10,9 +10,9 @@
 #
 # match keys (all optional; every key given must match):
 #   kinds:              change | revert
-#   record_types:       entity | knowledge_item | topic | claim | memory | watchlist | vocab_term
+#   record_types:       entity | knowledge_item | topic | claim | memory | watchlist | vocab_term | skill_subscription
 #   ops:                upsert | delete | claim_create | claim_update
-#   sources:            ui | api | harness | agent | upload | import | system | context_hub
+#   sources:            ui | api | harness | agent | skill | nugget | upload | import | system | context_hub
 #   wall_sides:         wall side of the record after the change
 #   epistemic_statuses: claim status after the change
 #   privileged:         true when a claim change creates or edits an approved fact or a mandatory
@@ -46,6 +46,29 @@ rules:
     approval: review
     approvers: [steward]
     min_approvals: 1
+
+  - id: nugget-proposal
+    description: >-
+      Public-side BYO-Traces nugget proposals always land in visual triage for independent
+      steward ratification (never auto-merged; dual-control: allow_self_approval is false).
+    match:
+      sources: [nugget]
+      wall_sides: [public_side]
+    approval: review
+    approvers: [steward]
+    min_approvals: 1
+    allow_self_approval: false
+
+  - id: nugget-proposal-restricted
+    description: >-
+      Private-side, above-the-wall, or unscoped BYO-Traces nugget proposals require independent
+      steward ratification (dual-control: allow_self_approval is false).
+    match:
+      sources: [nugget]
+    approval: review
+    approvers: [steward]
+    min_approvals: 1
+    allow_self_approval: false
 
   - id: personal-owner
     description: People edit their own personal memory and watchlist freely.

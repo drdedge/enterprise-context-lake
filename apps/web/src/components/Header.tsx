@@ -50,6 +50,7 @@ const NAV_ITEMS: Array<{ key: ViewKey; label: string }> = [
   { key: "table", label: "Table" },
   { key: "graph", label: "Graph" },
   { key: "skills", label: "Skills" },
+  { key: "curator", label: "Curator" },
   { key: "memory", label: "My Context" },
 ];
 
@@ -143,14 +144,15 @@ export function Header({
       ref={headerRef}
       role="banner"
       data-testid="app-header"
-      className="relative z-40 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#0A0A0B] px-4"
+      className="relative z-40 flex h-12 shrink-0 items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#0A0A0B] px-4 xl:gap-3"
     >
-      {/* Left: Brand mark + 4 lean views */}
-      <div className="flex min-w-0 items-center gap-4">
+      {/* Left: Brand mark + 6 lean views */}
+      <div className="flex min-w-0 items-center gap-3 xl:gap-4">
         <button
           type="button"
           onClick={() => onSelectView("home")}
-          className="flex shrink-0 items-center gap-2 rounded px-1 py-1 text-left text-sm font-medium tracking-tight text-[#FAFAFA] hover:bg-white/[0.04]"
+          title="Boundmark — Governed Knowledge Twin for AI Agents"
+          className="flex shrink-0 items-center gap-2 rounded px-1 py-1 text-left text-sm font-semibold tracking-tight text-[#FAFAFA] hover:bg-white/[0.04]"
         >
           <svg
             width="16"
@@ -178,7 +180,7 @@ export function Header({
               strokeLinecap="round"
             />
           </svg>
-          <span>Context Lake</span>
+          <span>Boundmark</span>
         </button>
 
         <nav aria-label="Primary" className="flex items-center gap-0.5">
@@ -191,7 +193,7 @@ export function Header({
                 data-testid={`nav-${item.key}`}
                 aria-current={active ? "page" : undefined}
                 onClick={() => onSelectView(item.key)}
-                className={`rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors ${
+                className={`whitespace-nowrap rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors ${
                   active
                     ? "bg-[#18181B] text-[#FAFAFA]"
                     : "text-[#A1A1AA] hover:bg-white/[0.04] hover:text-[#FAFAFA]"
@@ -210,7 +212,7 @@ export function Header({
         data-testid="cmdk-trigger"
         onClick={onOpenCommandPalette}
         title={`Search (${shortcutLabel})`}
-        className="flex h-8 w-52 items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#111113] px-2.5 text-[13px] text-[#A1A1AA] transition-colors hover:border-white/[0.16] hover:text-[#FAFAFA] lg:w-64"
+        className="flex h-8 w-44 min-w-[120px] shrink items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#111113] px-2.5 text-[13px] text-[#A1A1AA] transition-colors hover:border-white/[0.16] hover:text-[#FAFAFA] xl:w-60"
       >
         <span className="flex items-center gap-2 truncate">
           <Search className="h-3.5 w-3.5 shrink-0 text-[#94949E]" aria-hidden="true" />

@@ -1,4 +1,4 @@
-"""Cross-platform local development runner for Enterprise Context Lake.
+"""Cross-platform local development runner for Boundmark.
 
 Starts:
   1. FastAPI + FastMCP backend (Uvicorn on 127.0.0.1:8000)
@@ -422,7 +422,7 @@ def start_frontend(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Enterprise Context Lake local dev servers.")
+    parser = argparse.ArgumentParser(description="Run Boundmark local dev servers.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--api-port", type=int, default=8000)
     parser.add_argument("--web-port", type=int, default=5173)
@@ -483,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
                 proc=frontend_proc,
             )
 
-        print("\n=== Enterprise Context Lake — Local Dev Ready ===", flush=True)
+        print("\n=== Boundmark — Local Dev Ready ===", flush=True)
         print(f"  API / OpenAPI : http://{args.host}:{args.api_port}/docs (health: {health_url})", flush=True)
         print(f"  FastMCP Raw   : http://{args.host}:{args.api_port}/mcp", flush=True)
         print(f"  FastMCP Code  : http://{args.host}:{args.api_port}/mcp/codemode", flush=True)

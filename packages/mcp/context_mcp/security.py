@@ -10,6 +10,16 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from context_core.compression import canonical_json, to_posix_path
 from context_core.exceptions import ValidationError
+from context_core.nuggets import strip_uri_userinfo, validate_trace_url
+from context_core.policy import (
+    is_non_global_or_blocked_ip,
+    normalize_uri_host_candidates,
+    parse_ip_host,
+    scrub_malformed_uri_secrets,
+    scrub_uri_fragment,
+    scrub_uri_path_params,
+    scrub_uri_query,
+)
 
 MAX_CODEMODE_OUTPUT_BYTES = 65_536
 
@@ -31,6 +41,11 @@ SENSITIVE_QUERY_KEYS = frozenset(
         "pwd",
         "auth",
         "authorization",
+        "bearer",
+        "jwt",
+        "session",
+        "session_id",
+        "cookie",
         "sv",
         "se",
         "sp",
@@ -95,65 +110,104 @@ def _is_sensitive_param(key: str) -> bool:
 
 
 def sanitize_uri_secrets(uri: str | None) -> str | None:
-    """Strip sensitive query-string parameters from any URI/URL while preserving safe paths."""
+    """Strip sensitive query-string, path matrix, fragment, and userinfo secrets from any URI/URL."""
     if uri is None:
         return None
     raw = uri.strip()
     if not raw:
         return raw
 
-    # Normalize backslashes only for relative/non-URL paths
-    if "://" not in raw and "?" not in raw:
+    # Normalize backslashes only for relative/non-URL paths without query/fragment/matrix markers
+    if (
+        "://" not in raw
+        and "?" not in raw
+        and "#" not in raw
+        and ";" not in raw
+        and "%3b" not in raw.lower()
+    ):
         return to_posix_path(raw)
 
-    parsed = urlparse(raw)
-    if not parsed.query:
-        return to_posix_path(raw) if not parsed.scheme else raw
+    cleaned = strip_uri_userinfo(raw) if "://" in raw else raw
+    assert cleaned is not None
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return scrub_malformed_uri_secrets(
+            cleaned,
+            extra_keys=SENSITIVE_QUERY_KEYS,
+            extra_prefixes=SENSITIVE_QUERY_PREFIXES,
+        )
+    if (
+        not parsed.query
+        and not parsed.fragment
+        and not parsed.params
+        and ";" not in parsed.path
+        and "%3b" not in parsed.path.lower()
+    ):
+        return to_posix_path(cleaned) if not parsed.scheme else cleaned
 
-    filtered_pairs = [
-        (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if not _is_sensitive_param(k)
-    ]
-    new_query = urlencode(filtered_pairs, doseq=True)
+    new_path, new_params = scrub_uri_path_params(
+        parsed.path,
+        parsed.params,
+        extra_keys=SENSITIVE_QUERY_KEYS,
+        extra_prefixes=SENSITIVE_QUERY_PREFIXES,
+    )
+    new_query = (
+        scrub_uri_query(
+            parsed.query,
+            extra_keys=SENSITIVE_QUERY_KEYS,
+            extra_prefixes=SENSITIVE_QUERY_PREFIXES,
+        )
+        if parsed.query
+        else ""
+    )
+    new_fragment = (
+        scrub_uri_fragment(
+            parsed.fragment,
+            extra_keys=SENSITIVE_QUERY_KEYS,
+            extra_prefixes=SENSITIVE_QUERY_PREFIXES,
+        )
+        if parsed.fragment
+        else ""
+    )
     rebuilt = urlunparse(
-        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, parsed.fragment)
+        (parsed.scheme, parsed.netloc, new_path, new_params, new_query, new_fragment)
     )
     return to_posix_path(rebuilt) if not parsed.scheme else rebuilt
 
 
 def _is_blocked_ip(host: str) -> bool:
-    cleaned = host.strip("[]").lower()
-    if cleaned in BLOCKED_HOSTNAMES or cleaned.endswith(".local") or cleaned.endswith(".internal"):
-        return True
     try:
-        ip = ipaddress.ip_address(cleaned)
-    except ValueError:
-        # Check integer/hex/octal encoded IPv4 tricks (e.g., 2130706433 or 0x7f000001)
-        if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", cleaned):
-            try:
-                num = int(cleaned, 0)
-                if 0 <= num <= 0xFFFFFFFF:
-                    ip = ipaddress.IPv4Address(num)
-                else:
-                    return True
-            except ValueError:
-                return True
-        else:
-            return False
-
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+        _idna, candidates = normalize_uri_host_candidates(host)
+    except ValidationError:
+        return True
+    for cleaned in candidates:
+        if (
+            cleaned in BLOCKED_HOSTNAMES
+            or cleaned.endswith(".localhost")
+            or cleaned.endswith(".local")
+            or cleaned.endswith(".internal")
+        ):
+            return True
+        try:
+            ip = parse_ip_host(cleaned)
+        except ValidationError:
+            return True
+        if ip is not None and is_non_global_or_blocked_ip(ip):
+            return True
+    return False
 
 
 def validate_safe_uri(uri: str | None, *, field_name: str = "evidence_uri") -> str | None:
-    """Validate URI against SSRF / local-file / private-IP attacks and strip query secrets."""
+    """Validate URI against SSRF / local-file / private-IP attacks and strip query/fragment/userinfo secrets."""
     if uri is None:
         return None
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in uri):
+        raise ValidationError(
+            f"Blocked control character in {field_name}",
+            code="ssrf_blocked",
+            status_code=400,
+        )
     raw = uri.strip()
     if not raw:
         return None
@@ -166,7 +220,14 @@ def validate_safe_uri(uri: str | None, *, field_name: str = "evidence_uri") -> s
             status_code=400,
         )
 
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            f"Malformed URI in {field_name}: {exc}",
+            code="ssrf_blocked",
+            status_code=400,
+        ) from exc
     scheme = parsed.scheme.lower()
     if scheme:
         if scheme in BLOCKED_SCHEMES or scheme not in ALLOWED_REMOTE_SCHEMES:
@@ -176,13 +237,14 @@ def validate_safe_uri(uri: str | None, *, field_name: str = "evidence_uri") -> s
                 status_code=400,
             )
         if scheme in ("http", "https"):
-            hostname = parsed.hostname or ""
-            if not hostname or _is_blocked_ip(hostname):
+            try:
+                return validate_trace_url(raw)
+            except ValidationError as exc:
                 raise ValidationError(
-                    f"Blocked internal/loopback/metadata host in {field_name}",
+                    str(exc),
                     code="ssrf_blocked",
                     status_code=400,
-                )
+                ) from exc
     else:
         # Relative path — forbid traversal or absolute root paths
         posix = to_posix_path(raw)

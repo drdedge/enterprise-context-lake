@@ -63,7 +63,11 @@ class ContextHubService:
 
     def _require_release_manager(self, principal: Principal) -> None:
         groups = self._svc.rules.release_manager_groups
-        if principal.revoked or not principal.groups.intersection(groups):
+        if (
+            principal.revoked
+            or principal.actor_mode == "service"
+            or not principal.groups.intersection(groups)
+        ):
             raise AuthorizationError("Only release managers can export to or import from Context Hub: " + ", ".join(groups))
 
     # ------------------------------------------------------------------

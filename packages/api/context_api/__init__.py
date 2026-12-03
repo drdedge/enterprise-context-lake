@@ -1,4 +1,4 @@
-"""Enterprise Context Lake FastAPI application, authentication, SSE events, uploads, and AX discovery."""
+"""Boundmark (Governed Knowledge Twin for AI Agents) FastAPI application, authentication, SSE events, uploads, and AX discovery."""
 
 from context_api.app import create_app
 from context_api.auth import AuthService, parse_if_match_epoch

@@ -1,4 +1,4 @@
-"""Enterprise Context Lake dual FastMCP surface (Standard Primitives + Server-Side Code Mode)."""
+"""Boundmark (Governed Knowledge Twin for AI Agents) dual FastMCP surface (Standard Primitives + Server-Side Code Mode)."""
 
 from context_mcp.codemode import SANDBOX_RUNNER_PATH, execute_code, search_sdk
 from context_mcp.primitives import (

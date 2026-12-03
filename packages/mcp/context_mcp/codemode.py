@@ -182,11 +182,27 @@ SDK_METHODS: list[dict[str, Any]] = [
     {
         "name": "flagKnowledgeGap",
         "signature": (
-            "lake.flagKnowledgeGap(opts: { subject_key_or_topic: string; kind: 'gap'|'stale'|'wrong'|'observation'; "
-            "description: string; severity?: 'low'|'medium'|'high'; suggested_source?: string }): Promise<QuarantineResult>"
+            "lake.flagKnowledgeGap(opts: { subject_key_or_topic?: string; "
+            "kind?: 'gap'|'stale'|'wrong'|'observation'|'correction'|'schema_drift'|'nuance'|'conflict'|'workflow_pattern'; "
+            "description?: string; severity?: 'low'|'medium'|'high'; suggested_source?: string; "
+            "trace_id?: string; trace_url?: string; "
+            "source_platform?: 'langsmith'|'langfuse'|'phoenix'|'braintrust'|'datadog'|'otel'|'local_harness'|'manual'|'other'; "
+            "skill_id?: string; knowledge_item_id?: string; section_id?: string; "
+            "snippet_excerpt?: string; suggested_fix?: string; "
+            "clarifications?: Array<{ question: string; answer: string; answered_by?: string; answered_at?: string }>; "
+            "auto_propose?: boolean }): Promise<QuarantineOrNuggetResult>"
         ),
-        "description": "Record a quarantined unverified_observation for a missing mapping, stale source, or erroneous value.",
-        "example": 'return await lake.flagKnowledgeGap({ subject_key_or_topic: "veh:alpha-credit-offshore-lp", kind: "stale", description: "Admin code feed mismatch", severity: "high" });',
+        "description": (
+            "Record a quarantined knowledge gap observation OR submit a structured BYO-Traces "
+            "knowledge nugget (with trace pointers, clarifications, and section target) routed "
+            "into ADR-007 ChangeSet redlines."
+        ),
+        "example": (
+            'return await lake.flagKnowledgeGap({ kind: "correction", trace_id: "tr_101", '
+            'source_platform: "langsmith", skill_id: "crm-fund-mapping", section_id: "procedure", '
+            'snippet_excerpt: "Legacy admin code used", suggested_fix: "Verify composite crosswalk first", '
+            'clarifications: [{ question: "All feeders?", answer: "Yes, effective 2026-01-01." }] });'
+        ),
         "requires_memory": False,
     },
     {
@@ -510,11 +526,21 @@ async def _dispatch_host_rpc(
         res = await tool_flag_knowledge_gap(
             runtime,
             principal,
-            subject_key_or_topic=str(kw.get("subject_key_or_topic") or ""),
-            kind=str(kw.get("kind") or "gap"),
-            description=str(kw.get("description") or ""),
-            severity=str(kw.get("severity") or "medium"),
+            subject_key_or_topic=kw.get("subject_key_or_topic"),
+            kind="gap" if kw.get("kind") is None else kw.get("kind"),
+            description="" if kw.get("description") is None else kw.get("description"),
+            severity="medium" if kw.get("severity") is None else kw.get("severity"),
             suggested_source=kw.get("suggested_source"),
+            trace_id=kw.get("trace_id"),
+            trace_url=kw.get("trace_url"),
+            source_platform=kw.get("source_platform"),
+            skill_id=kw.get("skill_id"),
+            knowledge_item_id=kw.get("knowledge_item_id"),
+            section_id=kw.get("section_id"),
+            snippet_excerpt=kw.get("snippet_excerpt"),
+            suggested_fix=kw.get("suggested_fix"),
+            clarifications=kw.get("clarifications"),
+            auto_propose=True if kw.get("auto_propose") is None else bool(kw.get("auto_propose")),
         )
     elif canonical == "proposeUpdate":
         kw = dict(args[0]) if (args and isinstance(args[0], dict)) else {}
