@@ -150,6 +150,17 @@ export function CommandPalette({
         },
       },
       {
+        id: "cmd-curator",
+        kind: "view",
+        label: "Curator",
+        subtitle: "Nugget Triage, Scheduler & OTel Sink",
+        badge: "View",
+        run: () => {
+          onNavigateView("curator");
+          onClose();
+        },
+      },
+      {
         id: "cmd-memory",
         kind: "view",
         label: "My Context",

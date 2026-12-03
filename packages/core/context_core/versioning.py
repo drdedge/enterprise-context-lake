@@ -51,7 +51,7 @@ RECORD_TYPES: tuple[str, ...] = (
     "skill_subscription",
 )
 ChangeOp = Literal["upsert", "delete", "claim_create", "claim_update", "patch"]
-ChangeSource = Literal["ui", "api", "harness", "agent", "skill", "upload", "import", "system"]
+ChangeSource = Literal["ui", "api", "harness", "agent", "skill", "nugget", "upload", "import", "system"]
 ChangeStatus = Literal["proposed", "merged", "rejected", "conflict", "failed"]
 VersionOp = Literal["baseline", "create", "update", "delete", "import"]
 ChannelName = Literal["dev", "staging", "production"]
@@ -350,12 +350,22 @@ def combine_decisions(rules: list[ApprovalRule]) -> Decision:
 
 
 def approver_kinds_covered(principal: Principal, cs: ChangeSet) -> list[str]:
-    """Which of the change set's approver kinds this principal satisfies (for every item)."""
+    """Which of the change set's approver kinds this principal satisfies (for every item).
+
+    Service-mode principals (`actor_mode == "service"`) never satisfy human steward or
+    group approval rules directly; they may only satisfy an approver kind via explicit
+    rule-level `delegated_approver_groups` (e.g., `subscription-approval-agents`).
+    """
+    if principal.revoked:
+        return []
+    is_human = principal.actor_mode != "service"
     covered: list[str] = []
     for kind in cs.approvers:
         if kind == "steward":
             is_item_steward = bool(
-                cs.items and all(principal.groups.intersection(i.steward_groups) for i in cs.items)
+                is_human
+                and cs.items
+                and all(principal.groups.intersection(i.steward_groups) for i in cs.items)
             )
             is_delegated = bool(
                 cs.delegated_approver_groups
@@ -363,8 +373,12 @@ def approver_kinds_covered(principal: Principal, cs: ChangeSet) -> list[str]:
             )
             if is_item_steward or is_delegated:
                 covered.append(kind)
-        elif kind.startswith("group:") and kind.split(":", 1)[1] in principal.groups:
-            covered.append(kind)
+        elif kind.startswith("group:"):
+            group_name = kind.split(":", 1)[1]
+            if group_name in principal.groups and (
+                is_human or group_name in cs.delegated_approver_groups
+            ):
+                covered.append(kind)
     return covered
 
 

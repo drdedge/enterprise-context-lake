@@ -424,7 +424,12 @@ def create_primitive_mcp_server(
 
     @mcp.tool(
         name="flag_knowledge_gap",
-        description="Record a quarantined observation for a knowledge gap, stale source, or wrong claim.",
+        description=(
+            "Record a quarantined observation for a knowledge gap, stale source, or wrong claim, "
+            "OR submit a structured BYO-Traces knowledge nugget (with trace_id/trace_url, "
+            "skill_id/knowledge_item_id, section_id, snippet_excerpt, suggested_fix, and Q&A "
+            "clarifications) routed into ADR-007 ChangeSet redlines."
+        ),
         meta={
             "input_examples": [
                 {
@@ -432,16 +437,64 @@ def create_primitive_mcp_server(
                     "kind": "stale",
                     "description": "Custodian side letter addendum references ADM-904X effective 2026-01-01",
                     "severity": "high",
-                }
+                },
+                {
+                    "kind": "correction",
+                    "trace_id": "tr_ls_9042",
+                    "trace_url": "https://smith.langchain.com/o/org/projects/p/proj/r/tr_ls_9042",
+                    "source_platform": "langsmith",
+                    "skill_id": "crm-fund-mapping",
+                    "section_id": "procedure",
+                    "snippet_excerpt": "Agent mapped offshore LP via legacy admin code instead of composite crosswalk.",
+                    "suggested_fix": "Always verify custodian admin code against the active composite crosswalk before writing CRM mappings.",
+                    "clarifications": [
+                        {
+                            "question": "Does this apply to all offshore vehicles?",
+                            "answer": "Yes, for all Cayman and Ireland feeder vehicles effective 2026-01-01.",
+                        }
+                    ],
+                    "auto_propose": True,
+                },
             ]
         },
     )
     async def flag_knowledge_gap_tool(
-        subject_key_or_topic: str,
-        kind: Literal["gap", "stale", "wrong", "observation"],
-        description: str,
+        subject_key_or_topic: str | None = None,
+        kind: Literal[
+            "gap",
+            "stale",
+            "wrong",
+            "observation",
+            "correction",
+            "schema_drift",
+            "nuance",
+            "conflict",
+            "workflow_pattern",
+        ] = "gap",
+        description: str = "",
         severity: Literal["low", "medium", "high"] = "medium",
         suggested_source: str | None = None,
+        trace_id: str | None = None,
+        trace_url: str | None = None,
+        source_platform: Literal[
+            "langsmith",
+            "langfuse",
+            "phoenix",
+            "braintrust",
+            "datadog",
+            "otel",
+            "local_harness",
+            "manual",
+            "other",
+        ]
+        | None = None,
+        skill_id: str | None = None,
+        knowledge_item_id: str | None = None,
+        section_id: str | None = None,
+        snippet_excerpt: str | None = None,
+        suggested_fix: str | None = None,
+        clarifications: list[dict[str, Any]] | None = None,
+        auto_propose: bool = True,
     ) -> ToolResult:
         principal = await _principal()
         res = await tool_flag_knowledge_gap(
@@ -452,11 +505,27 @@ def create_primitive_mcp_server(
             description=description,
             severity=severity,
             suggested_source=suggested_source,
+            trace_id=trace_id,
+            trace_url=trace_url,
+            source_platform=source_platform,
+            skill_id=skill_id,
+            knowledge_item_id=knowledge_item_id,
+            section_id=section_id,
+            snippet_excerpt=snippet_excerpt,
+            suggested_fix=suggested_fix,
+            clarifications=clarifications,
+            auto_propose=auto_propose,
         )
-        summary = (
-            f"flag_knowledge_gap ({kind}, severity={severity}) quarantined as "
-            f"{res['claim']['claim_id']} (receipt={res['receipt_id']})"
-        )
+        if res.get("nugget_id"):
+            summary = (
+                f"flag_knowledge_gap ({res['kind']}, status={res.get('status')}) recorded nugget "
+                f"{res['nugget_id']} (change_set={res.get('change_set_id')}, receipt={res['receipt_id']})"
+            )
+        else:
+            summary = (
+                f"flag_knowledge_gap ({kind}, severity={severity}) quarantined as "
+                f"{res['claim']['claim_id']} (receipt={res['receipt_id']})"
+            )
         return _make_tool_result(res, summary)
 
     @mcp.tool(

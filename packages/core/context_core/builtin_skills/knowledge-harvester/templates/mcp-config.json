@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "enterprise-context-lake": {
+      "transport": "streamable-http",
+      "url": "http://localhost:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CONTEXT_LAKE_TOKEN}"
+      },
+      "skill_uri": "skill://knowledge-harvester/SKILL.md"
+    },
+    "enterprise-context-lake-codemode": {
+      "transport": "streamable-http",
+      "url": "http://localhost:8000/mcp/codemode",
+      "headers": {
+        "Authorization": "Bearer ${CONTEXT_LAKE_TOKEN}"
+      }
+    }
+  }
+}

@@ -8,7 +8,9 @@ from typing import Any
 
 import yaml
 
+from context_core.builtin_skills import load_builtin_skill_items
 from context_core.compression import lf_sha256_file, to_posix_path
+from context_core.frontmatter import extract_frontmatter_wall_side, parse_yaml_frontmatter
 from context_core.models import (
     Claim,
     ConflictSet,
@@ -30,14 +32,8 @@ from context_core.ports import StorePort
 
 
 def _parse_frontmatter(path: Path) -> tuple[dict[str, Any], str]:
-    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-    if not text.startswith("---\n"):
-        return {}, text
-    parts = text.split("---\n", 2)
-    if len(parts) < 3:
-        return {}, text
-    fm = yaml.safe_load(parts[1]) or {}
-    return (fm if isinstance(fm, dict) else {}), parts[2].strip()
+    text = path.read_text(encoding="utf-8")
+    return parse_yaml_frontmatter(text)
 
 
 def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
@@ -102,8 +98,17 @@ def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
     # Knowledge Factory items (domain_knowledge, data_access_guidance, skills/*/SKILL.md)
     knowledge_items: list[KnowledgeItem] = []
     kf_dir = fdir / "knowledge_factory"
+    kf_dir_resolved = kf_dir.resolve()
     for md_path in sorted(kf_dir.rglob("*.md")):
+        if md_path.is_symlink():
+            continue
+        try:
+            if not md_path.resolve().is_relative_to(kf_dir_resolved):
+                continue
+        except OSError:
+            continue
         fm, body = _parse_frontmatter(md_path)
+        item_wall = extract_frontmatter_wall_side(md_path) or WallSide.public_side
         rel_path = to_posix_path(md_path.relative_to(root))
         sha = lf_sha256_file(md_path)
         if md_path.name == "SKILL.md":
@@ -116,7 +121,7 @@ def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
                     slug=skill_name,
                     source_path=rel_path,
                     body_markdown=body,
-                    wall_side=WallSide(fm.get("wall_side", "public_side")),
+                    wall_side=item_wall,
                     read_acl_groups=list(fm.get("read_acl_groups", ["firm-all"])),
                     write_acl_groups=list(fm.get("write_acl_groups", ["fund-stewards"])),
                     topics=list(fm.get("topics", [])),
@@ -142,7 +147,7 @@ def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
                     slug=md_path.stem,
                     source_path=rel_path,
                     body_markdown=body,
-                    wall_side=WallSide(fm.get("wall_side", "public_side")),
+                    wall_side=item_wall,
                     read_acl_groups=list(fm.get("read_acl_groups", ["firm-all"])),
                     write_acl_groups=list(fm.get("write_acl_groups", ["fund-stewards"])),
                     topics=list(fm.get("topics", [])),
@@ -154,6 +159,12 @@ def load_fixture_bundle(repo_root: Path | None = None) -> dict[str, Any]:
                     okf_version=str(fm.get("okf_version", "0.2")),
                 )
             )
+
+    existing_item_ids = {ki.item_id for ki in knowledge_items}
+    for builtin_ki in load_builtin_skill_items():
+        if builtin_ki.item_id not in existing_item_ids:
+            knowledge_items.append(builtin_ki)
+            existing_item_ids.add(builtin_ki.item_id)
 
     revoked_principals = [
         (p["user_id"], p.get("revocation_reason", "Revoked in fixture seed"))

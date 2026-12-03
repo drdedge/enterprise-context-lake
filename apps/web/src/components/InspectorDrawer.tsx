@@ -28,6 +28,7 @@ import {
   formatReceiptShort,
   formatShortDate,
   formatWallSideLabel,
+  isStewardPrincipal,
   pluralize,
 } from "../utils/platform";
 
@@ -149,12 +150,7 @@ export function InspectorDrawer({
 
   if (!entityIdOrKey) return null;
 
-  const isSteward = Boolean(
-    me?.roles?.includes("fund_steward") ||
-      me?.roles?.includes("compliance_reviewer") ||
-      me?.groups?.includes("fund-stewards") ||
-      me?.groups?.includes("compliance-oversight"),
-  );
+  const isSteward = isStewardPrincipal(me);
 
   const handleResolveConflict = async (conflict: ConflictSetDTO) => {
     const winId = selectedWinClaim[conflict.conflict_set_id];

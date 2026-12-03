@@ -34,8 +34,16 @@ import type {
   SubscriptionTargetType,
   TemporalSnapshot,
   TopicDTO,
+  ViewKey,
 } from "../types/api";
-import { formatReceiptShort, formatWallSideLabel } from "../utils/platform";
+import {
+  formatReceiptShort,
+  formatWallSideLabel,
+  isStewardPrincipal,
+  wallDotClass,
+} from "../utils/platform";
+import { isZeroCredentialsSkill } from "../utils/skillBundle";
+import { SkillBundlePanel } from "./SkillBundlePanel";
 
 interface SkillsViewProps {
   auth: AuthContextState;
@@ -46,9 +54,10 @@ interface SkillsViewProps {
   dataEpoch: number;
   onSelectEntity: (idOrKey: string) => void;
   onMutated: () => void;
+  onNavigateView?: (view: ViewKey) => void;
 }
 
-type SkillTab = "subscriptions" | "proposals" | "context" | "procedure";
+type SkillTab = "subscriptions" | "proposals" | "context" | "procedure" | "install";
 
 const TARGET_TYPES: Array<{ value: SubscriptionTargetType; label: string; hint: string }> = [
   { value: "entity", label: "Entity", hint: "Pin structured claims, directives & conflicts for an entity" },
@@ -57,25 +66,6 @@ const TARGET_TYPES: Array<{ value: SubscriptionTargetType; label: string; hint: 
   { value: "wiki_page", label: "Wiki Entity Page", hint: "Pin wall-cut entity page sections & citations" },
   { value: "claim_slice", label: "Claim Slice", hint: "Pin filtered claims across an entity or '*' (steward review)" },
 ];
-
-function isStewardPrincipal(me: PrincipalMeDTO | null): boolean {
-  if (!me) return false;
-  const groups = new Set(me.groups || []);
-  const roles = new Set(me.roles || []);
-  return (
-    groups.has("fund-stewards") ||
-    groups.has("compliance-oversight") ||
-    roles.has("fund_steward") ||
-    roles.has("compliance_reviewer") ||
-    roles.has("managing_director")
-  );
-}
-
-function wallDotClass(wallSide?: string | null): string {
-  if (wallSide === "above_the_wall") return "bg-[#38BDF8]";
-  if (wallSide === "private_side") return "bg-[#F59E0B]";
-  return "bg-[#34D399]";
-}
 
 function decisionPillClass(decision: ApprovalAgentDecisionDTO["decision"]): string {
   if (decision === "approved") {
@@ -99,6 +89,7 @@ export function SkillsView({
   dataEpoch,
   onSelectEntity,
   onMutated,
+  onNavigateView,
 }: SkillsViewProps) {
   const [skills, setSkills] = useState<SkillSummaryDTO[]>([]);
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
@@ -491,10 +482,20 @@ export function SkillsView({
                         </span>
                       )}
                     </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-[#71717A]">
+                    <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-[#94949E]">
                       <span className="truncate">{sk.skill_id}</span>
                       <span className="shrink-0 tabular-nums">{sk.subscription_count} pins</span>
                     </div>
+                    {isZeroCredentialsSkill(sk) && (
+                      <div className="mt-1.5">
+                        <span
+                          data-testid="zero-creds-badge"
+                          className="inline-flex items-center rounded border border-[#38BDF8]/30 bg-[#0C2233] px-1.5 py-0.5 font-mono text-[10px] text-[#7DD3FC]"
+                        >
+                          Zero-Creds Harness
+                        </span>
+                      </div>
+                    )}
                   </button>
                 );
               })}
@@ -580,13 +581,21 @@ export function SkillsView({
                       <span className={`h-1.5 w-1.5 rounded-full ${wallDotClass(detail.wall_side)}`} />
                       {formatWallSideLabel(detail.wall_side)}
                     </span>
+                    {isZeroCredentialsSkill(detail) && (
+                      <span
+                        data-testid="skill-header-zero-creds-badge"
+                        className="inline-flex items-center rounded border border-[#38BDF8]/30 bg-[#0C2233] px-2 py-0.5 font-mono text-[10px] text-[#7DD3FC]"
+                      >
+                        Zero-Creds Harness
+                      </span>
+                    )}
                   </div>
                   <p className="mt-1 max-w-3xl text-xs leading-relaxed text-[#A1A1AA]">
                     {detail.description}
                   </p>
                 </div>
 
-                <div className="flex shrink-0 flex-col items-end gap-1 font-mono text-[10px] text-[#71717A]">
+                <div className="flex shrink-0 flex-col items-end gap-1 font-mono text-[10px] text-[#94949E]">
                   <span className="rounded border border-white/[0.07] bg-[#111113] px-2 py-0.5 text-[#D4D4D8]">
                     {detail.resource_uris.skill_md}
                   </span>
@@ -597,7 +606,7 @@ export function SkillsView({
               </div>
 
               {/* Sub-Navigation Tabs */}
-              <div className="mt-4 flex items-center gap-5">
+              <div className="mt-4 flex items-center gap-5 overflow-x-auto">
                 {(
                   [
                     {
@@ -619,6 +628,10 @@ export function SkillsView({
                       key: "procedure" as SkillTab,
                       label: "Procedure (SKILL.md)",
                     },
+                    {
+                      key: "install" as SkillTab,
+                      label: "Harness Bundle",
+                    },
                   ] as Array<{ key: SkillTab; label: string; count?: number; highlight?: boolean }>
                 ).map((t) => {
                   const active = activeTab === t.key;
@@ -628,8 +641,8 @@ export function SkillsView({
                       type="button"
                       data-testid={`skills-tab-${t.key}`}
                       onClick={() => setActiveTab(t.key)}
-                      className={`relative flex items-center gap-1.5 pb-2.5 text-xs font-medium transition-colors ${
-                        active ? "text-[#FAFAFA]" : "text-[#71717A] hover:text-[#D4D4D8]"
+                      className={`relative flex shrink-0 items-center gap-1.5 whitespace-nowrap pb-2.5 text-xs font-medium transition-colors ${
+                        active ? "text-[#FAFAFA]" : "text-[#94949E] hover:text-[#D4D4D8]"
                       }`}
                     >
                       <span>{t.label}</span>
@@ -1563,6 +1576,15 @@ export function SkillsView({
                     </pre>
                   </div>
                 </div>
+              )}
+
+              {/* TAB 5: HARNESS BUNDLE */}
+              {activeTab === "install" && (
+                <SkillBundlePanel
+                  auth={auth}
+                  detail={detail}
+                  onNavigateView={onNavigateView}
+                />
               )}
             </div>
           </>

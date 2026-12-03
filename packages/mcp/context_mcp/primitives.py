@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from typing import Any
+from urllib.parse import urlparse
+
+from pydantic import ValidationError as PydanticValidationError
 
 from context_core.compression import ensure_utc, format_utc
 from context_core.exceptions import AuthenticationError, NotFoundError, SurfacePolicyError, ValidationError
@@ -12,15 +16,29 @@ from context_core.models import (
     ClaimCreateInput,
     ClaimFacets,
     ContextBundleQuery,
+    KnowledgeNuggetCreateInput,
     MemoryUpsertInput,
+    NuggetClarification,
     Principal,
     SearchFilter,
 )
+from context_core.nuggets import KnowledgeNuggetService, validate_trace_url
 
 from context_mcp.runtime import LakeRuntime, make_receipt
 from context_mcp.security import sanitize_uri_secrets, validate_safe_uri
 
 VALID_GAP_KINDS = frozenset({"gap", "stale", "wrong", "observation"})
+VALID_NUGGET_KINDS = frozenset(
+    {"correction", "schema_drift", "nuance", "conflict", "workflow_pattern"}
+)
+VALID_FLAG_KINDS = VALID_GAP_KINDS | VALID_NUGGET_KINDS
+_LEGACY_TO_NUGGET_KIND: dict[str, str] = {
+    "wrong": "correction",
+    "stale": "schema_drift",
+    "gap": "nuance",
+    "observation": "workflow_pattern",
+}
+_CANONICAL_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]*:[a-zA-Z0-9._-]+$")
 
 
 def _normalize_direction(direction: str) -> str:
@@ -595,80 +613,301 @@ async def tool_resolve_context(
     return data
 
 
+def get_nugget_service(runtime: LakeRuntime) -> KnowledgeNuggetService:
+    """Return the runtime's KnowledgeNuggetService (lazily instantiating a fallback if not pre-wired)."""
+    svc = runtime.extra.get("nuggets")
+    if isinstance(svc, KnowledgeNuggetService):
+        return svc
+    versions_obj = runtime.extra.get("versions")
+    skills_obj = runtime.extra.get("skills")
+    svc = KnowledgeNuggetService(
+        get_store=lambda: runtime.store,
+        get_policy=lambda: runtime.policy,
+        get_versions=versions_obj if callable(versions_obj) else (lambda: versions_obj),
+        get_skills=skills_obj if callable(skills_obj) else (lambda: skills_obj),
+    )
+    runtime.extra["nuggets"] = svc
+    return svc
+
+
+def _validate_trace_url(trace_url: str | None) -> str | None:
+    cleaned = validate_safe_uri(trace_url, field_name="trace_url")
+    if not cleaned:
+        return None
+    try:
+        return validate_trace_url(cleaned)
+    except ValidationError as exc:
+        raise ValidationError(
+            str(exc),
+            code="ssrf_blocked",
+            status_code=400,
+        ) from exc
+
+
+def _normalize_clarifications(
+    raw: list[dict[str, Any]] | None, principal: Principal
+) -> list[NuggetClarification]:
+    if not raw:
+        return []
+    if not isinstance(raw, list):
+        raise ValidationError("clarifications must be a list of {question, answer} dicts")
+    out: list[NuggetClarification] = []
+    for item in raw:
+        if isinstance(item, NuggetClarification):
+            out.append(item)
+            continue
+        if not isinstance(item, dict):
+            raise ValidationError("Each clarification must be a dict with 'question' and 'answer'")
+        q = str(item.get("question") or item.get("q") or "").strip()
+        a = str(item.get("answer") or item.get("a") or "").strip()
+        if not q or not a:
+            raise ValidationError("Each clarification requires non-empty 'question' and 'answer'")
+        payload: dict[str, Any] = {
+            "question": q,
+            "answer": a,
+            "answered_by": item.get("answered_by") or principal.user_id,
+        }
+        if item.get("answered_at") is not None:
+            payload["answered_at"] = item["answered_at"]
+        try:
+            out.append(NuggetClarification.model_validate(payload))
+        except PydanticValidationError as exc:
+            raise ValidationError(f"Invalid clarification entry: {exc}") from exc
+    return out
+
+
+def _opt_str(val: Any, field_name: str) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValidationError(f"{field_name} must be a string")
+    return val
+
+
 async def tool_flag_knowledge_gap(
     runtime: LakeRuntime,
     principal: Principal,
     *,
-    subject_key_or_topic: str,
+    subject_key_or_topic: str | None = None,
     kind: str = "gap",
-    description: str,
+    description: str = "",
     severity: str = "medium",
     suggested_source: str | None = None,
+    trace_id: str | None = None,
+    trace_url: str | None = None,
+    source_platform: str | None = None,
+    skill_id: str | None = None,
+    knowledge_item_id: str | None = None,
+    section_id: str | None = None,
+    snippet_excerpt: str | None = None,
+    suggested_fix: str | None = None,
+    clarifications: list[dict[str, Any]] | None = None,
+    auto_propose: bool = True,
 ) -> dict[str, Any]:
-    """Record a quarantined unverified_observation for a missing mapping, stale source, or wrong value."""
-    norm_kind = (kind or "gap").strip().lower()
-    if norm_kind not in VALID_GAP_KINDS:
-        raise ValidationError(f"Invalid kind '{kind}'; expected one of {sorted(VALID_GAP_KINDS)}")
+    """Record a quarantined observation OR ingest a BYO-Traces KnowledgeNugget into ADR-007 redlines."""
+    subject_key_or_topic = _opt_str(subject_key_or_topic, "subject_key_or_topic")
+    kind_val = _opt_str(kind, "kind")
+    description = _opt_str(description, "description") or ""
+    severity = _opt_str(severity, "severity") or "medium"
+    suggested_source = _opt_str(suggested_source, "suggested_source")
+    trace_id = _opt_str(trace_id, "trace_id")
+    trace_url = _opt_str(trace_url, "trace_url")
+    source_platform = _opt_str(source_platform, "source_platform")
+    skill_id = _opt_str(skill_id, "skill_id")
+    knowledge_item_id = _opt_str(knowledge_item_id, "knowledge_item_id")
+    section_id = _opt_str(section_id, "section_id")
+    snippet_excerpt = _opt_str(snippet_excerpt, "snippet_excerpt")
+    suggested_fix = _opt_str(suggested_fix, "suggested_fix")
+
+    norm_kind = (kind_val or "gap").strip().lower()
+    if norm_kind not in VALID_FLAG_KINDS:
+        raise ValidationError(f"Invalid kind '{kind}'; expected one of {sorted(VALID_FLAG_KINDS)}")
 
     safe_source = validate_safe_uri(suggested_source, field_name="suggested_source")
+    if safe_source and safe_source.lower().startswith(("http://", "https://")):
+        safe_source = _validate_trace_url(safe_source)
+    safe_trace_url = _validate_trace_url(trace_url)
 
-    # Resolve authorized subject entity or fallback to an authorized operational entity
-    target = await runtime.store.get_entity(subject_key_or_topic, principal=principal)
-    if target is None:
-        entities = await runtime.store.list_entities(principal=principal, limit=50)
-        target = next((e for e in entities if e.canonical_key == "proj:q1-2026-audit"), None)
-        if target is None and entities:
-            target = entities[0]
-    if target is None:
-        raise NotFoundError("No authorized subject entity available for knowledge gap report")
-
-    payload = ClaimCreateInput(
-        subject_id=target.entity_id,
-        subject_canonical_key=target.canonical_key,
-        predicate=f"knowledge_{norm_kind}",
-        object_value=f"[{severity.upper()}] {subject_key_or_topic}: {description}",
-        context_purpose="knowledge_factory",
-        scope_type="firm",
-        scope_id="firm",
-        channel="fact",
-        epistemic_status="unverified_observation",
-        kind=norm_kind,
-        is_mandatory=False,
-        facets=ClaimFacets(
-            domain_nature="non_financial",
-            modality="qualitative",
-            epistemic_temporal="actual",
-            periodicity="point_in_time",
-            ingestion_channel="agent_extracted",
-        ),
-        source_system="agent:flag_knowledge_gap",
-        evidence_uri=safe_source,
-        excerpt=description[:400],
-        wall_side=target.wall_side,
-        read_acl_groups=list(target.read_acl_groups),
-        write_acl_groups=list(target.write_acl_groups),
-        force_supersede=False,
+    has_nugget_fields = any(
+        val is not None and val != "" and val != []
+        for val in (
+            trace_id,
+            safe_trace_url,
+            source_platform,
+            skill_id,
+            knowledge_item_id,
+            section_id,
+            snippet_excerpt,
+            suggested_fix,
+            clarifications,
+        )
     )
-    res = await runtime.store.write_claim(payload, principal=principal)
-    epochs = await runtime.store.get_epochs()
-    receipt = make_receipt(
+    is_nugget = (norm_kind in VALID_NUGGET_KINDS) or has_nugget_fields
+
+    if not is_nugget:
+        # 100% backward-compatible legacy quarantined observation path
+        subj = (subject_key_or_topic or "").strip()
+        target = await runtime.store.get_entity(subj, principal=principal) if subj else None
+        if target is None:
+            entities = await runtime.store.list_entities(principal=principal, limit=50)
+            target = next((e for e in entities if e.canonical_key == "proj:q1-2026-audit"), None)
+            if target is None and entities:
+                target = entities[0]
+        if target is None:
+            raise NotFoundError("No authorized subject entity available for knowledge gap report")
+
+        payload = ClaimCreateInput(
+            subject_id=target.entity_id,
+            subject_canonical_key=target.canonical_key,
+            predicate=f"knowledge_{norm_kind}",
+            object_value=f"[{severity.upper()}] {subj or target.canonical_key}: {description}",
+            context_purpose="knowledge_factory",
+            scope_type="firm",
+            scope_id="firm",
+            channel="fact",
+            epistemic_status="unverified_observation",
+            kind=norm_kind,
+            is_mandatory=False,
+            facets=ClaimFacets(
+                domain_nature="non_financial",
+                modality="qualitative",
+                epistemic_temporal="actual",
+                periodicity="point_in_time",
+                ingestion_channel="agent_extracted",
+            ),
+            source_system="agent:flag_knowledge_gap",
+            evidence_uri=safe_source,
+            excerpt=description[:400],
+            wall_side=target.wall_side,
+            read_acl_groups=list(target.read_acl_groups),
+            write_acl_groups=list(target.write_acl_groups),
+            force_supersede=False,
+        )
+        res = await runtime.store.write_claim(payload, principal=principal)
+        epochs = await runtime.store.get_epochs()
+        receipt = make_receipt(
+            principal=principal,
+            data_epoch=res.data_epoch,
+            policy_epoch=epochs.policy_epoch,
+            tool_or_endpoint="mcp.flag_knowledge_gap",
+            claim_ids=[res.claim.claim_id],
+        )
+        await runtime.store.record_receipt(receipt)
+        return {
+            "quarantined": True,
+            "kind": norm_kind,
+            "severity": severity,
+            "claim": _dump_claim(res.claim),
+            "conflict_detected": res.conflict_detected,
+            "conflict_set_id": res.conflict_set_id,
+            "data_epoch": res.data_epoch,
+            "policy_epoch": epochs.policy_epoch,
+            "receipt_id": receipt.receipt_id,
+        }
+
+    # BYO-Traces KnowledgeNugget delegation path
+    nugget_kind = (
+        norm_kind if norm_kind in VALID_NUGGET_KINDS else _LEGACY_TO_NUGGET_KIND[norm_kind]
+    )
+    subj = (subject_key_or_topic or "").strip()
+    eff_skill_id = (skill_id or "").strip() or None
+    eff_ki_id = (knowledge_item_id or "").strip() or None
+    eff_entity_key: str | None = None
+    inferred_title: str | None = None
+
+    if subj:
+        subj_low = subj.lower()
+        if subj_low.startswith("kf:"):
+            if eff_ki_id is None:
+                suffix = subj[3:].strip()
+                if suffix:
+                    eff_ki_id = f"kf:{suffix}"
+        elif subj_low.startswith("skill:"):
+            if eff_skill_id is None:
+                suffix = subj[6:].strip()
+                if suffix:
+                    eff_skill_id = suffix
+        elif _CANONICAL_KEY_RE.match(subj):
+            eff_entity_key = subj
+        else:
+            inferred_title = subj
+
+    eff_snippet = (snippet_excerpt or "").strip() or (description or "").strip()
+    eff_fix = (suggested_fix or "").strip() or (description or "").strip() or eff_snippet
+    if not eff_snippet and not eff_fix:
+        raise ValidationError("Either description or snippet_excerpt/suggested_fix is required")
+    if not eff_snippet:
+        eff_snippet = eff_fix
+
+    eff_title = (
+        inferred_title
+        or ((description or "").strip()[:120] or None)
+        or (eff_snippet[:120] if eff_snippet else None)
+    )
+    eff_trace_url = safe_trace_url or (
+        safe_source
+        if safe_source and safe_source.lower().startswith(("http://", "https://"))
+        else None
+    )
+    norm_clarifications = _normalize_clarifications(clarifications, principal)
+
+    try:
+        nugget_in = KnowledgeNuggetCreateInput(
+            kind=nugget_kind,  # type: ignore[arg-type]
+            title=eff_title,
+            trace_id=(trace_id or "").strip() or None,
+            trace_url=eff_trace_url,
+            source_platform=source_platform or ("local_harness" if trace_id or eff_trace_url else "manual"),  # type: ignore[arg-type]
+            skill_id=eff_skill_id,
+            knowledge_item_id=eff_ki_id,
+            entity_key=eff_entity_key,
+            section_id=(section_id or "").strip() or None,
+            snippet_excerpt=eff_snippet,
+            suggested_fix=eff_fix,
+            clarifications=norm_clarifications,
+            auto_propose=bool(auto_propose),
+        )
+    except PydanticValidationError as exc:
+        raise ValidationError(f"Invalid knowledge nugget payload: {exc}") from exc
+
+    svc = get_nugget_service(runtime)
+    result = await svc.create_nugget(
+        nugget_in,
         principal=principal,
-        data_epoch=res.data_epoch,
-        policy_epoch=epochs.policy_epoch,
         tool_or_endpoint="mcp.flag_knowledge_gap",
-        claim_ids=[res.claim.claim_id],
     )
-    await runtime.store.record_receipt(receipt)
+    epochs = await runtime.store.get_epochs()
+    nugget_dict = (
+        result["nugget"].model_dump(mode="json")
+        if hasattr(result["nugget"], "model_dump")
+        else result["nugget"]
+    )
+    change_set = result.get("change_set")
+    if hasattr(change_set, "model_dump"):
+        change_set = change_set.model_dump(mode="json")
+    change_set_id = (
+        nugget_dict.get("change_set_id")
+        or result.get("change_id")
+        or (change_set.get("change_id") if isinstance(change_set, dict) else None)
+    )
     return {
+        # Legacy keys (100% preserved)
         "quarantined": True,
-        "kind": norm_kind,
+        "kind": nugget_dict["kind"],
         "severity": severity,
-        "claim": _dump_claim(res.claim),
-        "conflict_detected": res.conflict_detected,
-        "conflict_set_id": res.conflict_set_id,
-        "data_epoch": res.data_epoch,
+        "claim": None,
+        "conflict_detected": False,
+        "conflict_set_id": None,
+        "data_epoch": result.get("data_epoch", epochs.data_epoch),
         "policy_epoch": epochs.policy_epoch,
-        "receipt_id": receipt.receipt_id,
+        "receipt_id": result["receipt_id"],
+        # BYO-Traces nugget keys
+        "nugget": nugget_dict,
+        "nugget_id": nugget_dict["nugget_id"],
+        "change_set_id": change_set_id,
+        "change_id": result.get("change_id") or change_set_id,
+        "change_set": change_set,
+        "status": nugget_dict["status"],
     }
 
 

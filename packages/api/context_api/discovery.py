@@ -29,6 +29,7 @@ def render_llms_txt(skills: list[KnowledgeItem]) -> str:
         "- `GET/PUT /api/v1/config/adapters`: runtime hot-swap across `store`, `retrieval`, and `llm_mode`",
         "- `POST /api/v1/context/bundle` & `GET /api/v1/context/resolve`: two-channel stratified context bundle (`facts`, `directives`, `conflicts`, `memories`, immutable `ContextAssemblyReceipt`)",
         "- `GET /api/v1/skills`, `GET /api/v1/skills/{skill_id}/context`, `GET /api/v1/skills/{skill_id}/changes`, `GET/POST/DELETE /api/v1/skills/{skill_id}/subscriptions`, `POST /api/v1/skills/{skill_id}/push`, `GET /api/v1/skills/proposals`, `GET /api/v1/skills/approval-agent`, `POST /api/v1/skills/approval-agent/run`: skill context pinning, one-call subscribed pull, governed push, and bounded approval agent (ADR-010)",
+        "- `POST/GET /api/v1/knowledge/nuggets`, `GET /api/v1/knowledge/nuggets/{nugget_id}`, `POST /api/v1/knowledge/nuggets/{nugget_id}/propose`, `POST /api/v1/knowledge/nuggets/{nugget_id}/triage`: BYO-Traces knowledge nugget ingestion, ADR-007 Markdown section redlines, and steward triage",
         "- `GET /api/v1/events/catalog` & `POST /api/v1/events/poll`: SEP-3415-aligned canonical event catalog (`lake.skill_context.changed`, `lake.proposal.created`, `lake.conflict.opened`) and ACL-filtered pointer-only cursor polling",
         "- `GET /api/v1/entities` & `GET /api/v1/entities/{id_or_key}`: canonical four-plane entities (supports `Accept: text/markdown`)",
         "- `GET /api/v1/search`: zero-leakage lexical + alias + facet search",
@@ -60,6 +61,7 @@ def build_agents_manifest(skills: list[KnowledgeItem]) -> dict[str, Any]:
         "mcp_endpoint": "/mcp",
         "codemode_endpoint": "/mcp/codemode",
         "llms_txt": "/llms.txt",
+        "nuggets_endpoint": "/api/v1/knowledge/nuggets",
         "primitive_tools": [
             "filter",
             "search",

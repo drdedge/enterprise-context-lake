@@ -1,7 +1,7 @@
 export type WallSide = "public_side" | "private_side" | "above_the_wall";
 export type ActorMode = "obo" | "service";
 export type ChannelMode = "direct" | "shared";
-export type ViewKey = "home" | "table" | "graph" | "skills" | "memory";
+export type ViewKey = "home" | "table" | "graph" | "skills" | "curator" | "memory";
 
 export type GraphLens =
   | "topic"
@@ -552,11 +552,24 @@ export interface AgentChatResponseDTO {
 
 export interface CuratorPatchDTO {
   patch_id: string;
-  status: string;
+  wall_side?: WallSide;
+  read_acl_groups?: string[];
+  target_type?: "claim" | "entity" | "knowledge_item" | "topic" | string;
   target_id?: string;
-  summary: string;
-  diff?: string;
+  title?: string;
+  rationale?: string;
+  unified_diff?: string;
+  proposed_changes?: Record<string, unknown>;
+  source_claim_ids?: string[];
+  stale_evidence_paths?: string[];
+  status: "pending_steward_review" | "approved" | "rejected" | string;
   created_at?: string;
+  created_by?: string;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  // Legacy compatibility aliases
+  summary?: string;
+  diff?: string;
 }
 
 export interface ApiErrorBody {
@@ -564,7 +577,7 @@ export interface ApiErrorBody {
     code?: string;
     message?: string;
   };
-  detail?: string;
+  detail?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -657,6 +670,11 @@ export interface ChangeItemDTO {
   before_version: number | null;
   applied_version: number | null;
   rule_id: string | null;
+  before?: Record<string, unknown> | null;
+  after?: Record<string, unknown> | null;
+  wall_side_before?: WallSide | string | null;
+  wall_side_after?: WallSide | string | null;
+  read_acl_after?: string[] | null;
   changes?: FieldChangeDTO[];
   redline?: RedlineSegment[];
 }
@@ -676,15 +694,25 @@ export interface ChangeSetDTO {
   rule_ids: string[];
   approvers: string[];
   min_approvals: number;
+  allow_self_approval?: boolean;
   items: ChangeItemDTO[];
   approvals: ApprovalDTO[];
   created_at: string;
+  decided_at?: string | null;
   merged_at: string | null;
   reverts_change_id: string | null;
   reverted_by_change_id: string | null;
   error: string | null;
   can_approve: boolean;
+  approver_kinds_you_cover?: string[];
+  item_count?: number;
 }
+
+/** Summary shape returned by GET /api/v1/change-sets (items omitted, item_count included). */
+export type ChangeSetSummaryDTO = Omit<ChangeSetDTO, "items"> & {
+  items?: ChangeItemDTO[];
+  item_count: number;
+};
 
 // ---------------------------------------------------------------------------
 // Entity pages (ADR-009)
@@ -762,6 +790,8 @@ export interface SkillSummaryDTO {
   subscription_count: number;
   pending_proposal_count: number;
   resource_uris: SkillResourceUrisDTO;
+  zero_credentials?: boolean;
+  metadata?: Record<string, unknown>;
 }
 
 export interface SkillSubscriptionDTO {
@@ -824,6 +854,7 @@ export interface SkillDetailDTO {
   resource_uris: SkillResourceUrisDTO;
   subscriptions: SkillSubscriptionDTO[];
   pending_proposals: SkillSubscriptionProposalDTO[];
+  zero_credentials?: boolean;
 }
 
 export interface SkillMutationResponseDTO {
@@ -968,5 +999,279 @@ export interface ApprovalAgentRunResultDTO {
   escalated: number;
   skipped: number;
   decisions: ApprovalAgentDecisionDTO[];
+}
+
+// ---------------------------------------------------------------------------
+// BYO-Traces Knowledge Nuggets (Item 1)
+// ---------------------------------------------------------------------------
+
+export type NuggetKind =
+  | "correction"
+  | "schema_drift"
+  | "nuance"
+  | "conflict"
+  | "workflow_pattern";
+
+export type NuggetStatus =
+  | "ingested"
+  | "proposed"
+  | "ratified"
+  | "rejected"
+  | "archived";
+
+export type TraceSourcePlatform =
+  | "langsmith"
+  | "langfuse"
+  | "phoenix"
+  | "braintrust"
+  | "datadog"
+  | "otel"
+  | "local_harness"
+  | "manual"
+  | "other";
+
+export type NuggetTriageAction = "approve" | "reject" | "archive";
+
+export interface NuggetClarificationDTO {
+  question: string;
+  answer: string;
+  answered_by?: string | null;
+  answered_at?: string;
+}
+
+export interface KnowledgeNuggetDTO {
+  nugget_id: string;
+  kind: NuggetKind;
+  status: NuggetStatus;
+  title: string;
+  trace_id: string | null;
+  trace_url: string | null;
+  source_platform: TraceSourcePlatform;
+  skill_id: string | null;
+  knowledge_item_id: string | null;
+  entity_key: string | null;
+  section_id: string | null;
+  snippet_excerpt: string;
+  suggested_fix: string;
+  clarifications: NuggetClarificationDTO[];
+  tags: string[];
+  wall_side: WallSide;
+  read_acl_groups: string[];
+  write_acl_groups: string[];
+  submitted_by: string;
+  agent_id: string | null;
+  run_id: string | null;
+  change_set_id: string | null;
+  claim_id: string | null;
+  content_sha256: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeNuggetCreateInputDTO {
+  kind: NuggetKind;
+  title?: string;
+  trace_id?: string | null;
+  trace_url?: string | null;
+  source_platform?: TraceSourcePlatform;
+  skill_id?: string | null;
+  knowledge_item_id?: string | null;
+  entity_key?: string | null;
+  section_id?: string | null;
+  snippet_excerpt: string;
+  suggested_fix: string;
+  clarifications?: NuggetClarificationDTO[];
+  tags?: string[];
+  wall_side?: WallSide;
+  read_acl_groups?: string[];
+  write_acl_groups?: string[];
+  auto_propose?: boolean;
+}
+
+export type NuggetCountsByStatusDTO = Record<NuggetStatus, number>;
+
+export interface NuggetListResponseDTO {
+  nuggets: KnowledgeNuggetDTO[];
+  total: number;
+  counts_by_status: NuggetCountsByStatusDTO;
+}
+
+export interface NuggetIngestResponseDTO {
+  nugget: KnowledgeNuggetDTO;
+  change_set: ChangeSetDTO | null;
+  change_id: string | null;
+  receipt_id: string;
+  data_epoch: number;
+}
+
+export interface NuggetDetailResponseDTO {
+  nugget: KnowledgeNuggetDTO;
+  change_set: ChangeSetDTO | null;
+}
+
+export interface NuggetProposeResponseDTO {
+  nugget: KnowledgeNuggetDTO;
+  change_set: ChangeSetDTO;
+  change_id: string;
+  data_epoch: number;
+}
+
+export interface NuggetTriageResponseDTO {
+  nugget: KnowledgeNuggetDTO;
+  change_set: ChangeSetDTO | null;
+  data_epoch: number;
+}
+
+// ---------------------------------------------------------------------------
+// Shippable Zero-Credentials Harness Skill Bundles (Item 2)
+// ---------------------------------------------------------------------------
+
+export interface SkillBundleFileDTO {
+  path: string;
+  content: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface SkillInstallGuideDTO {
+  title: string;
+  target_path: string;
+  commands: string[];
+  config_snippet: string;
+}
+
+export interface SkillBundleInstallGuidesDTO {
+  claude_code: SkillInstallGuideDTO;
+  cursor: SkillInstallGuideDTO;
+  deepagents: SkillInstallGuideDTO;
+  codex: SkillInstallGuideDTO;
+  [harness: string]: SkillInstallGuideDTO;
+}
+
+export interface SkillBundleDTO {
+  skill_id: string;
+  display_name: string;
+  description: string;
+  wall_side: WallSide;
+  zero_credentials: boolean;
+  skill_uri: string;
+  skill_md: string;
+  files: SkillBundleFileDTO[];
+  install_guides: SkillBundleInstallGuidesDTO;
+}
+
+// ---------------------------------------------------------------------------
+// Curator Profile, Wall-Isolated Scheduler & Fail-Closed OTel Sink (Item 3)
+// ---------------------------------------------------------------------------
+
+export interface CuratorOtlpConfigDTO {
+  enabled: boolean;
+  otlp_endpoint: string | null;
+  service_name: string;
+  allow_content: boolean;
+  headers: Record<string, string>;
+}
+
+export interface CuratorConfigDTO {
+  enabled: boolean;
+  interval_minutes: number;
+  wall_sides: WallSide[];
+  instructions: string;
+  model: string;
+  model_boundary: string;
+  skills: string[];
+  target_knowledge_kinds: string[];
+  create_change_sets: boolean;
+  otlp: CuratorOtlpConfigDTO;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface CuratorConfigPatchDTO {
+  enabled?: boolean;
+  interval_minutes?: number;
+  wall_sides?: WallSide[];
+  instructions?: string;
+  model?: string;
+  model_boundary?: string;
+  skills?: string[];
+  target_knowledge_kinds?: string[];
+  create_change_sets?: boolean;
+  otlp?: Partial<CuratorOtlpConfigDTO>;
+}
+
+export interface CuratorPassSummaryDTO {
+  wall_side: WallSide | string;
+  started_at: string;
+  finished_at: string;
+  stale_count: number;
+  patches_created: number;
+  change_sets_created: number;
+  nuggets_processed: number;
+  status: string;
+}
+
+export interface CuratorSchedulerStatusDTO {
+  running: boolean;
+  in_progress: boolean;
+  active_wall_side: WallSide | string | null;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  total_runs: number;
+  last_passes: CuratorPassSummaryDTO[];
+}
+
+export interface CuratorOtelSinkStatusDTO {
+  active: boolean;
+  wall_filter_enforced: boolean;
+  otlp_endpoint: string | null;
+  service_name: string;
+  allow_content: boolean;
+  exported_traces: number;
+  dropped_traces: number;
+}
+
+export interface CuratorConfigResponseDTO {
+  config: CuratorConfigDTO;
+  scheduler: CuratorSchedulerStatusDTO;
+  otel_sink: CuratorOtelSinkStatusDTO;
+}
+
+export interface CuratorStatusResponseDTO {
+  scheduler: CuratorSchedulerStatusDTO;
+  otel_sink: CuratorOtelSinkStatusDTO;
+  enabled: boolean;
+}
+
+export interface StalenessItemDTO {
+  claim_id?: string | null;
+  item_id?: string | null;
+  evidence_path: string;
+  expected_sha256: string;
+  actual_sha256?: string | null;
+  reason: string;
+  wall_side: WallSide;
+}
+
+export interface StalenessReportDTO {
+  checked_count: number;
+  stale_items: StalenessItemDTO[];
+  wall_side?: WallSide | null;
+  checked_at: string;
+}
+
+export interface CuratorRunRequestDTO {
+  wall_side?: WallSide | null;
+  skills?: string[] | null;
+  instructions?: string | null;
+  create_change_sets?: boolean | null;
+}
+
+export interface CuratorRunResponseDTO {
+  staleness_report: StalenessReportDTO;
+  created_patches: CuratorPatchDTO[];
+  created_change_sets: ChangeSetDTO[];
+  processed_nugget_ids: string[];
+  passes: CuratorPassSummaryDTO[];
 }
 

@@ -12,7 +12,15 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from context_core.models import Claim, ConflictSet, Entity, KnowledgeItem, WallSide
+from context_core.models import (
+    Claim,
+    ConflictSet,
+    CuratorDraftPatch,
+    Entity,
+    KnowledgeItem,
+    KnowledgeNugget,
+    WallSide,
+)
 
 ModelBoundary = Literal["internal", "external"]
 
@@ -22,7 +30,7 @@ PUBLIC = WallSide.public_side.value
 def _wall_of(item: Any) -> str | None:
     if isinstance(item, Claim):
         ws = item.acl.wall_side
-    elif isinstance(item, (Entity, KnowledgeItem)):
+    elif isinstance(item, (Entity, KnowledgeItem, KnowledgeNugget, CuratorDraftPatch)):
         ws = item.wall_side
     elif isinstance(item, ConflictSet):
         walls = {_wall_of(c) for c in item.claims}

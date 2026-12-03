@@ -88,8 +88,12 @@ def ensure_utc(dt: datetime | str | None) -> datetime | None:
         if val.endswith("Z"):
             val = val[:-1] + "+00:00"
         parsed = datetime.fromisoformat(val)
-    else:
+    elif isinstance(dt, datetime):
         parsed = dt
+    else:
+        raise ValueError(
+            f"Invalid datetime value: expected ISO-8601 string or datetime, got {type(dt).__name__}"
+        )
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)

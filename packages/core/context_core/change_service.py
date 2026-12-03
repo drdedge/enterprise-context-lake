@@ -10,6 +10,8 @@ import asyncio
 import uuid
 from typing import Any, Callable
 
+from pydantic import ValidationError as PydanticValidationError
+
 from context_core.exceptions import (
     AuthorizationError,
     NotFoundError,
@@ -28,7 +30,12 @@ from context_core.models import (
     SkillSubscription,
     Topic,
     TopicPatchInput,
+    WallSide,
     WatchlistUpdateInput,
+)
+from context_core.builtin_skills import (
+    collect_store_skill_identities,
+    load_builtin_skill_items,
 )
 from context_core.policy import PolicyEngine, wall_allows
 from context_core.vocabulary import VocabTerm, normalize_term_key, term_id_for, validate_term_change
@@ -64,6 +71,7 @@ from context_core.versioning import (
 )
 
 PRIVILEGED_STATUSES = {"approved_fact"}
+_PRIVILEGED_STEWARD_GROUPS = frozenset({"fund-stewards", "compliance-oversight"})
 
 
 def _principal_snapshot(p: Principal) -> dict[str, Any]:
@@ -99,19 +107,251 @@ class ChangeSetService:
     # Helpers
     # ------------------------------------------------------------------
 
-    async def _steward_groups(self, record_type: str, after: dict[str, Any] | None, before: dict[str, Any] | None) -> list[str]:
-        rec = after or before or {}
+    async def _resolve_subscription_skill_acl(
+        self,
+        after: dict[str, Any] | None,
+        author: Principal,
+    ) -> tuple[WallSide, list[str], list[str]] | None:
+        """Resolve store-authoritative (wall_side, read_acl, write_acl) for a skill_subscription's skill_id.
+
+        Raises uniform ``NotFoundError`` when the skill does not exist or is unreadable by ``author``
+        (ADR-003 zero existence leakage).
+        """
+        if not after:
+            return None
+        raw_skill_id = str(after.get("skill_id") or "").strip().lower()
+        if raw_skill_id.startswith("skill:"):
+            raw_skill_id = raw_skill_id.removeprefix("skill:")
+        if not raw_skill_id:
+            raise ValidationError("skill_subscription requires skill_id")
+        if not hasattr(self.store, "list_knowledge_items") and not hasattr(
+            self.store, "get_entity_raw"
+        ):
+            return None
+
+        matched_ki = None
+        if hasattr(self.store, "list_knowledge_items"):
+            items = await self.store.list_knowledge_items(principal=author)
+            matched_ki = next(
+                (
+                    k
+                    for k in items
+                    if k.knowledge_kind == "skill_procedure"
+                    and (
+                        k.slug.lower() == raw_skill_id
+                        or k.item_id.lower() == f"kf:skill-{raw_skill_id}"
+                        or k.item_id.lower() == raw_skill_id
+                    )
+                ),
+                None,
+            )
+
+        matched_ent = None
+        if hasattr(self.store, "get_entity_raw"):
+            ent = await self.store.get_entity_raw(f"skill:{raw_skill_id}")
+            if ent is not None and self.policy.can_read_entity(author, ent):
+                matched_ent = ent
+
+        if matched_ki is None and matched_ent is None:
+            store_ids, store_slugs = await collect_store_skill_identities(self.store)
+            for item in load_builtin_skill_items():
+                slug_low = item.slug.strip().lower()
+                if slug_low != raw_skill_id and item.item_id.lower() != raw_skill_id:
+                    continue
+                if item.item_id.lower() in store_ids or slug_low in store_slugs:
+                    continue
+                if self.policy.can_read_record(
+                    author,
+                    wall_side=item.wall_side,
+                    read_acl_groups=item.read_acl_groups,
+                ):
+                    matched_ki = item
+                    break
+
+        if matched_ki is None and matched_ent is None:
+            raise NotFoundError(f"Skill not found: {raw_skill_id}")
+
+        if matched_ki is not None and matched_ent is not None:
+            skill_wall = (
+                matched_ent.wall_side
+                if wall_allows(matched_ent.wall_side, matched_ki.wall_side)
+                else matched_ki.wall_side
+            )
+            skill_read = list(matched_ki.read_acl_groups)
+            skill_write = sorted(
+                {
+                    str(g).strip()
+                    for g in [*(matched_ki.write_acl_groups or []), *(matched_ent.write_acl_groups or [])]
+                    if str(g).strip()
+                }
+            )
+            return skill_wall, skill_read, skill_write
+        if matched_ki is not None:
+            return (
+                matched_ki.wall_side,
+                list(matched_ki.read_acl_groups),
+                [str(g).strip() for g in (matched_ki.write_acl_groups or []) if str(g).strip()],
+            )
+        assert matched_ent is not None
+        return (
+            matched_ent.wall_side,
+            list(matched_ent.read_acl_groups),
+            [str(g).strip() for g in (matched_ent.write_acl_groups or []) if str(g).strip()],
+        )
+
+    async def _resolve_subscription_target_acl(
+        self,
+        after: dict[str, Any] | None,
+        author: Principal,
+    ) -> tuple[WallSide, list[str], list[str]] | None:
+        """Resolve store-authoritative (wall_side, read_acl, write_acl) for a skill_subscription target.
+
+        Never trusts caller-supplied ACL fields and raises uniform ``NotFoundError`` when a
+        referenced target does not exist or is unreadable by ``author`` (ADR-003 zero existence leakage).
+        """
+        if not after:
+            return None
+        target_type = str(after.get("target_type") or "").strip().lower()
+        target_id = str(after.get("target_id") or "").strip()
+        if not target_type or not target_id:
+            return None
+        if target_type in ("entity", "wiki_page"):
+            if not hasattr(self.store, "get_entity_raw"):
+                return None
+            ent = await self.store.get_entity_raw(target_id)
+            if ent is None or not self.policy.can_read_entity(author, ent):
+                raise NotFoundError(f"Subscription target not found: {target_id}")
+            return (
+                ent.wall_side,
+                list(ent.read_acl_groups),
+                [str(g).strip() for g in (ent.write_acl_groups or []) if str(g).strip()],
+            )
+        if target_type == "knowledge_item":
+            if not hasattr(self.store, "list_knowledge_items"):
+                return None
+            items = await self.store.list_knowledge_items(principal=author)
+            matched = next(
+                (
+                    k
+                    for k in items
+                    if k.item_id.lower() == target_id.lower() or k.slug.lower() == target_id.lower()
+                ),
+                None,
+            )
+            if matched is None:
+                store_ids, store_slugs = await collect_store_skill_identities(self.store)
+                for item in load_builtin_skill_items():
+                    if (
+                        item.item_id.lower() != target_id.lower()
+                        and item.slug.lower() != target_id.lower()
+                    ):
+                        continue
+                    if (
+                        item.item_id.lower() in store_ids
+                        or item.slug.strip().lower() in store_slugs
+                    ):
+                        continue
+                    if self.policy.can_read_record(
+                        author,
+                        wall_side=item.wall_side,
+                        read_acl_groups=item.read_acl_groups,
+                    ):
+                        matched = item
+                        break
+            if matched is None:
+                raise NotFoundError(f"Subscription target not found: {target_id}")
+            return (
+                matched.wall_side,
+                list(matched.read_acl_groups),
+                [str(g).strip() for g in (matched.write_acl_groups or []) if str(g).strip()],
+            )
+        if target_type == "topic":
+            if not hasattr(self.store, "list_topics"):
+                return None
+            topics = await self.store.list_topics(principal=author)
+            matched_t = next(
+                (
+                    t
+                    for t in topics
+                    if t.slug.lower() == target_id.lower() or t.topic_id.lower() == target_id.lower()
+                ),
+                None,
+            )
+            if matched_t is None:
+                raise NotFoundError(f"Subscription target not found: {target_id}")
+            owner = str(matched_t.owner_group).strip() if matched_t.owner_group else ""
+            return (WallSide.public_side, ["firm-all"], [owner] if owner else [])
+        if target_type == "claim":
+            if not hasattr(self.store, "get_claim_raw"):
+                return None
+            clm = await self.store.get_claim_raw(target_id)
+            if clm is None or not self.policy.can_read_claim(author, clm):
+                raise NotFoundError(f"Subscription target not found: {target_id}")
+            return (
+                clm.acl.wall_side,
+                list(clm.acl.read_acl_groups),
+                [str(g).strip() for g in (clm.acl.write_acl_groups or []) if str(g).strip()],
+            )
+        if target_type == "claim_slice":
+            if target_id != "*" and hasattr(self.store, "get_entity_raw"):
+                ent = await self.store.get_entity_raw(target_id)
+                if ent is None or not self.policy.can_read_entity(author, ent):
+                    raise NotFoundError(f"Subscription target not found: {target_id}")
+                return (
+                    ent.wall_side,
+                    list(ent.read_acl_groups),
+                    [str(g).strip() for g in (ent.write_acl_groups or []) if str(g).strip()],
+                )
+            return None
+        return None
+
+    async def _steward_groups(
+        self,
+        record_type: str,
+        after: dict[str, Any] | None,
+        before: dict[str, Any] | None,
+        *,
+        author: Principal | None = None,
+    ) -> list[str]:
         if record_type in ("entity", "knowledge_item", "skill_subscription"):
-            groups = set(rec.get("write_acl_groups") or [])
-            if before:
-                groups |= set(before.get("write_acl_groups") or [])
-            return sorted(groups) or ["fund-stewards"]
+            if before is not None:
+                # Existing records: steward eligibility is derived STRICTLY from `before`
+                # so callers can never inject their own group into `after` to self-escalate.
+                groups = {
+                    str(g).strip()
+                    for g in (before.get("write_acl_groups") or [])
+                    if str(g).strip()
+                }
+                return sorted(groups) or ["fund-stewards"]
+            if author is not None and self._is_human_steward(author):
+                groups = {
+                    str(g).strip()
+                    for g in ((after or {}).get("write_acl_groups") or [])
+                    if str(g).strip()
+                }
+                return sorted(groups) or ["fund-stewards"]
+            if record_type == "skill_subscription" and author is not None:
+                resolved_target = await self._resolve_subscription_target_acl(after, author)
+                target_write = resolved_target[2] if resolved_target is not None else None
+                if target_write:
+                    return sorted(set(target_write) | {"fund-stewards"})
+                return ["fund-stewards"]
+            after_groups = {
+                str(g).strip()
+                for g in ((after or {}).get("write_acl_groups") or [])
+                if str(g).strip()
+            }
+            return sorted(after_groups & _PRIVILEGED_STEWARD_GROUPS) or ["fund-stewards"]
         if record_type in ("topic", "vocab_term"):
-            groups = {rec.get("owner_group") or "fund-stewards"}
-            if before and before.get("owner_group"):
-                groups.add(before["owner_group"])
-            return sorted(groups)
+            if before is not None:
+                owner = str(before.get("owner_group") or "").strip()
+                return [owner] if owner else ["fund-stewards"]
+            owner = str((after or {}).get("owner_group") or "").strip()
+            if author is not None and self._is_human_steward(author):
+                return [owner] if owner else ["fund-stewards"]
+            return [owner] if owner in _PRIVILEGED_STEWARD_GROUPS else ["fund-stewards"]
         if record_type == "claim":
+            rec = after or before or {}
             subject = rec.get("subject_id")
             ent = await self.store.get_entity_raw(subject) if subject and hasattr(self.store, "get_entity_raw") else None
             return list(ent.write_acl_groups) if ent is not None else ["fund-stewards"]
@@ -183,7 +423,166 @@ class ChangeSetService:
     # Preparing items (before image, preview of after image, facts for rules)
     # ------------------------------------------------------------------
 
-    async def _prepare_item(self, seq: int, raw: ChangeItemInput, author: Principal) -> ChangeItem:
+    @staticmethod
+    def _is_human_steward(author: Principal) -> bool:
+        return bool(
+            not author.revoked
+            and author.actor_mode != "service"
+            and (
+                author.groups.intersection({"fund-stewards", "compliance-oversight"})
+                or author.roles.intersection({"fund_steward", "compliance_reviewer", "managing_director"})
+            )
+        )
+
+    @staticmethod
+    def _is_internal_curator(author: Principal) -> bool:
+        return bool(
+            not author.revoked
+            and author.actor_mode == "service"
+            and author.user_id
+            in (
+                "agent:curator:public_side",
+                "agent:curator:private_side",
+                "agent:curator:above_the_wall",
+            )
+            and "curator_agent" in author.roles
+        )
+
+    @classmethod
+    def _enforce_owner_group(
+        cls,
+        *,
+        rt: str,
+        author: Principal,
+        after: dict[str, Any],
+        before_payload: dict[str, Any] | None,
+    ) -> None:
+        owner_after = str(after.get("owner_group") or "").strip()
+        if not owner_after:
+            raise ValidationError(f"{rt} owner_group cannot be empty")
+        if cls._is_human_steward(author) or cls._is_internal_curator(author):
+            return
+        if before_payload is not None:
+            before_owner = str(before_payload.get("owner_group") or "").strip()
+            if before_owner:
+                if owner_after != before_owner:
+                    raise AuthorizationError(
+                        f"Information barrier: non-stewards cannot modify owner_group on {rt}"
+                    )
+            elif owner_after not in _PRIVILEGED_STEWARD_GROUPS:
+                raise AuthorizationError(
+                    f"Information barrier: non-stewards cannot assign non-steward owner_group on {rt}"
+                )
+        elif owner_after not in _PRIVILEGED_STEWARD_GROUPS:
+            raise AuthorizationError(
+                f"Information barrier: non-stewards cannot assign non-steward owner_group on new {rt}"
+            )
+
+    @classmethod
+    def _enforce_upsert_acl(
+        cls,
+        *,
+        rt: str,
+        author: Principal,
+        after: dict[str, Any],
+        before_payload: dict[str, Any] | None,
+        target_write_acl: list[str] | None = None,
+        allow_trusted_write_acl: bool = False,
+    ) -> None:
+        wall_after_str = wall_value(after.get("wall_side"))
+        read_after = [str(g).strip() for g in (after.get("read_acl_groups") or []) if str(g).strip()]
+        if not read_after:
+            raise ValidationError(f"{rt} read_acl_groups cannot be empty")
+        write_after = [str(g).strip() for g in (after.get("write_acl_groups") or []) if str(g).strip()]
+        if not write_after:
+            raise ValidationError(f"{rt} write_acl_groups cannot be empty")
+        if wall_after_str != WallSide.public_side.value and any(
+            g.lower() == "firm-all" for g in read_after
+        ):
+            raise AuthorizationError(
+                f"Information barrier: cannot assign firm-all read_acl_groups on non-public {rt}"
+            )
+        if cls._is_human_steward(author):
+            return
+        is_internal_curator = cls._is_internal_curator(author)
+        if before_payload is not None:
+            before_wall_str = wall_value(before_payload.get("wall_side"))
+            before_read = [
+                str(g).strip()
+                for g in (before_payload.get("read_acl_groups") or [])
+                if str(g).strip()
+            ]
+            if before_wall_str and not wall_allows(wall_after_str, before_wall_str):
+                raise AuthorizationError(
+                    f"Information barrier: non-stewards cannot downgrade wall_side on {rt}"
+                )
+            before_has_firm_all = any(g.lower() == "firm-all" for g in before_read)
+            if not before_has_firm_all and not set(read_after).issubset(set(before_read)):
+                raise AuthorizationError(
+                    f"Information barrier: non-stewards cannot broaden read_acl_groups on {rt}"
+                )
+            required_oversight = set(before_read).intersection(_PRIVILEGED_STEWARD_GROUPS)
+            if required_oversight and not required_oversight.issubset(set(read_after)):
+                raise AuthorizationError(
+                    f"Information barrier: non-stewards cannot remove compliance-oversight or fund-stewards from {rt} read_acl_groups"
+                )
+            if before_has_firm_all and wall_after_str != WallSide.public_side.value:
+                allowed = set(author.groups) | _PRIVILEGED_STEWARD_GROUPS
+                if not set(read_after).issubset(allowed):
+                    raise AuthorizationError(
+                        f"Information barrier: non-stewards cannot inject unheld groups into restricted {rt} read_acl_groups"
+                    )
+            if not is_internal_curator:
+                before_write = [
+                    str(g).strip()
+                    for g in (before_payload.get("write_acl_groups") or [])
+                    if str(g).strip()
+                ]
+                if before_write:
+                    if set(write_after) != set(before_write):
+                        raise AuthorizationError(
+                            f"Information barrier: non-stewards cannot modify write_acl_groups on {rt}"
+                        )
+                elif not set(write_after).issubset(_PRIVILEGED_STEWARD_GROUPS):
+                    raise AuthorizationError(
+                        f"Information barrier: non-stewards cannot assign non-steward write_acl_groups on {rt}"
+                    )
+        else:
+            if wall_after_str != WallSide.public_side.value and not is_internal_curator:
+                allowed = set(author.groups) | _PRIVILEGED_STEWARD_GROUPS
+                if not set(read_after).issubset(allowed):
+                    raise AuthorizationError(
+                        f"Information barrier: non-stewards cannot inject unheld groups into restricted {rt} read_acl_groups"
+                    )
+            if not is_internal_curator:
+                if rt == "skill_subscription":
+                    allowed_write = set(target_write_acl or []) | _PRIVILEGED_STEWARD_GROUPS
+                    required_write = set(target_write_acl or []).intersection(
+                        _PRIVILEGED_STEWARD_GROUPS
+                    )
+                    if not set(write_after).issubset(allowed_write):
+                        raise AuthorizationError(
+                            "Information barrier: non-stewards cannot assign unauthorized write_acl_groups on skill_subscription"
+                        )
+                    if required_write and not required_write.issubset(set(write_after)):
+                        raise AuthorizationError(
+                            "Information barrier: non-stewards cannot remove steward or oversight groups from skill_subscription write_acl_groups"
+                        )
+                elif not allow_trusted_write_acl and not set(write_after).issubset(
+                    _PRIVILEGED_STEWARD_GROUPS
+                ):
+                    raise AuthorizationError(
+                        f"Information barrier: non-stewards cannot assign non-steward write_acl_groups on new {rt}"
+                    )
+
+    async def _prepare_item(
+        self,
+        seq: int,
+        raw: ChangeItemInput,
+        author: Principal,
+        *,
+        allow_trusted_write_acl: bool = False,
+    ) -> ChangeItem:
         rt, op = raw.record_type, raw.op
         payload = dict(raw.payload)
         record_id = raw.record_id
@@ -191,162 +590,358 @@ class ChangeSetService:
         after: dict[str, Any] | None
         owner: str | None = None
 
-        if rt == "claim":
-            if op == "claim_create":
-                inp = ClaimCreateInput.model_validate(payload)
-                subject = inp.subject_id or inp.subject_canonical_key or ""
-                ent = await self.store.get_entity_raw(subject) if hasattr(self.store, "get_entity_raw") else None
-                if ent is None:
-                    raise NotFoundError(f"Subject entity not found: {subject}")
-                preview = Claim(
-                    claim_id="(new)",
-                    subject_id=ent.entity_id,
-                    predicate=inp.predicate,
-                    object_value=inp.object_value,
-                    object_entity_id=inp.object_entity_id,
-                    context_purpose=inp.context_purpose,
-                    scope_type=inp.scope_type,
-                    scope_id=inp.scope_id,
-                    channel=inp.channel,
-                    epistemic_status=inp.epistemic_status,
-                    is_mandatory=inp.is_mandatory,
-                    facets=inp.facets,
-                    provenance=inp.provenance or Claim.model_fields["provenance"].default_factory(),  # type: ignore[misc]
-                    acl=inp.acl or Claim.model_fields["acl"].default_factory(),  # type: ignore[misc]
-                )
-                record_id = claim_slot_id(preview)
-                before_v = self.ledger.latest_version("claim", record_id)
-                after = preview.model_dump(mode="json")
-            elif op == "claim_update":
-                claim_id = payload.pop("claim_id", None) or (record_id if record_id and "|" not in record_id else None)
-                if not claim_id:
-                    raise ValidationError("claim_update needs payload.claim_id")
-                existing = await self.store.get_claim_raw(claim_id) if hasattr(self.store, "get_claim_raw") else None
-                if existing is None or not self.policy.can_read_claim(author, existing):
-                    raise NotFoundError(f"Claim not found: {claim_id}")
-                if existing.superseded_at is not None:
-                    raise OptimisticConcurrencyError(f"Claim {claim_id} was already superseded")
-                patch = ClaimUpdateInput.model_validate(payload)
-                record_id = claim_slot_id(existing)
-                before_v = self.ledger.latest_version("claim", record_id)
-                upd = {k: v for k, v in patch.model_dump(exclude_none=True).items() if k in {"object_value", "epistemic_status", "valid_from", "valid_to", "is_mandatory", "facets"}}
-                after = existing.model_copy(update=upd).model_dump(mode="json")
-                payload = {"claim_id": claim_id, **patch.model_dump(mode="json", exclude_none=True)}
-                before_payload = existing.model_dump(mode="json")
-                before_v = before_v.model_copy(update={"payload": before_payload}) if before_v else None
-            else:
-                raise ValidationError(f"Unsupported op {op} for claims")
-        elif rt == "topic" and op == "patch":
-            # Rename, nest, merge or archive: applied through update_topic, which also keeps the
-            # parent/child links of neighbouring topics consistent.
-            record_id = record_id or payload.get("topic_id")
-            payload.pop("topic_id", None)
-            if not record_id:
-                raise ValidationError("topic patch needs record_id")
-            fields = TopicPatchInput.model_validate(payload).model_dump(mode="json", exclude_none=True)
-            before_v = self.ledger.latest_version("topic", record_id)
-            if before_v is None or before_v.payload is None:
-                raise NotFoundError(f"Topic not found: {record_id}")
-            after = Topic.model_validate({**before_v.payload, **fields}).model_dump(mode="json")
-            payload = {"topic_id": record_id, **fields}
-        elif rt == "vocab_term":
-            # Steward edits to the editable taxonomy (ADR-008): add a term, re-parent, relabel,
-            # approve a proposed term (status active), merge it into another, or deprecate it.
-            if op != "upsert":
-                raise ValidationError("vocab_term supports op 'upsert' only (deprecate with status instead of deleting)")
-            if not record_id:
-                vocab, key = payload.get("vocab"), payload.get("key")
-                if not vocab or not key:
-                    raise ValidationError("vocab_term upsert needs record_id (<vocab>:<key>) or payload.vocab and payload.key")
-                record_id = term_id_for(normalize_term_key(vocab), normalize_term_key(key))
-            vocab, _, key = record_id.partition(":")
-            before_v = self.ledger.latest_version("vocab_term", record_id)
-            base = before_v.payload if before_v and before_v.payload else None
-            if base is None and hasattr(self.store, "get_vocab_term"):
-                current = await self.store.get_vocab_term(record_id)
-                base = current.model_dump(mode="json") if current else None
-            term = VocabTerm.model_validate({**(base or {}), **payload, "vocab": vocab, "key": key})
-            if hasattr(self.store, "vocabulary_index"):
-                validate_term_change(term, await self.store.vocabulary_index())
-            after = term.model_dump(mode="json")
-            payload = after
-        elif rt in ("entity", "knowledge_item", "topic"):
-            model = {"entity": Entity, "knowledge_item": KnowledgeItem, "topic": Topic}[rt]
-            key = {"entity": "entity_id", "knowledge_item": "item_id", "topic": "topic_id"}[rt]
-            if op != "upsert":
-                raise ValidationError(f"{rt} supports op 'upsert' only (archive with status instead of deleting)")
-            record_id = record_id or payload.get(key)
-            if not record_id:
-                raise ValidationError(f"{rt} upsert needs {key}")
-            payload[key] = record_id
-            before_v = self.ledger.latest_version(rt, record_id)
-            merged = {**(before_v.payload if before_v and before_v.payload else {}), **payload}
-            after = model.model_validate(merged).model_dump(mode="json")
-            payload = after
-        elif rt == "skill_subscription":
-            if op == "delete":
-                record_id = record_id or payload.get("subscription_id")
-                if not record_id:
-                    raise ValidationError("skill_subscription delete needs record_id or subscription_id")
-                before_v = self.ledger.latest_version("skill_subscription", record_id)
-                if before_v is None or before_v.payload is None:
-                    getter = getattr(self.store, "get_skill_subscription_raw", None)
-                    existing_sub = await getter(record_id) if getter is not None else None
-                    if existing_sub is None:
-                        raise NotFoundError(f"Skill subscription not found: {record_id}")
-                    before_v = VersionRecord(
-                        record_type="skill_subscription",
-                        record_id=record_id,
-                        version_no=0,
-                        change_id="direct",
-                        op="baseline",
-                        recorded_at=ts(),
-                        wall_side=wall_value(existing_sub.wall_side),
-                        read_acl_groups=list(existing_sub.read_acl_groups),
-                        label=record_label("skill_subscription", existing_sub.model_dump(mode="json")),
-                        payload=existing_sub.model_dump(mode="json"),
+        try:
+            if rt == "claim":
+                if op == "claim_create":
+                    inp = ClaimCreateInput.model_validate(payload)
+                    subject = inp.subject_id or inp.subject_canonical_key or ""
+                    ent = await self.store.get_entity_raw(subject) if hasattr(self.store, "get_entity_raw") else None
+                    if ent is None or not self.policy.can_read_entity(author, ent):
+                        raise NotFoundError(f"Subject entity not found: {subject}")
+                    # Enforce fail-closed wall_side and read_acl_groups inheritance from subject entity
+                    acl = (inp.acl or Claim.model_fields["acl"].default_factory()).model_copy(deep=True)  # type: ignore[misc]
+                    if inp.wall_side is not None and not wall_allows(inp.wall_side, ent.wall_side):
+                        raise AuthorizationError(
+                            f"Information barrier: claim wall_side ({inp.wall_side.value}) cannot be less restrictive than subject entity ({ent.wall_side.value})"
+                        )
+                    if inp.wall_side is None and ent.wall_side != WallSide.public_side:
+                        if not wall_allows(acl.wall_side, ent.wall_side):
+                            acl.wall_side = ent.wall_side
+                        if inp.read_acl_groups is None and (
+                            any(g.lower() == "firm-all" for g in acl.read_acl_groups)
+                            or (
+                                "firm-all" not in ent.read_acl_groups
+                                and not set(acl.read_acl_groups).issubset(set(ent.read_acl_groups))
+                            )
+                        ):
+                            acl.read_acl_groups = list(ent.read_acl_groups)
+                    if not wall_allows(acl.wall_side, ent.wall_side):
+                        acl.wall_side = ent.wall_side
+                    if acl.wall_side != WallSide.public_side and any(
+                        g.lower() == "firm-all" for g in acl.read_acl_groups
+                    ):
+                        if inp.read_acl_groups is not None:
+                            raise AuthorizationError(
+                                "Information barrier: cannot assign firm-all read_acl_groups on non-public claim"
+                            )
+                        inherited = [g for g in ent.read_acl_groups if g.lower() != "firm-all"]
+                        if not inherited:
+                            inherited = sorted(g for g in author.groups if g.lower() != "firm-all")
+                        if not inherited:
+                            raise AuthorizationError(
+                                "Information barrier: cannot assign firm-all read_acl_groups on non-public claim"
+                            )
+                        acl.read_acl_groups = inherited
+                    claim_read = [
+                        str(g).strip()
+                        for g in (acl.read_acl_groups or [])
+                        if str(g).strip()
+                    ]
+                    if not claim_read:
+                        raise ValidationError("claim read_acl_groups cannot be empty")
+                    acl.read_acl_groups = claim_read
+                    if not self._is_human_steward(author):
+                        ent_has_firm_all = any(
+                            g.lower() == "firm-all" for g in ent.read_acl_groups
+                        )
+                        if not ent_has_firm_all and not set(claim_read).issubset(
+                            set(ent.read_acl_groups)
+                        ):
+                            raise AuthorizationError(
+                                "Information barrier: claim read_acl_groups cannot broaden beyond subject entity read_acl_groups"
+                            )
+                        if (
+                            ent_has_firm_all
+                            and acl.wall_side != WallSide.public_side
+                            and not self._is_internal_curator(author)
+                        ):
+                            allowed = set(author.groups) | _PRIVILEGED_STEWARD_GROUPS
+                            if not set(claim_read).issubset(allowed):
+                                raise AuthorizationError(
+                                    "Information barrier: non-stewards cannot inject unheld groups into restricted claim read_acl_groups"
+                                )
+                        required_oversight = set(ent.read_acl_groups).intersection(
+                            _PRIVILEGED_STEWARD_GROUPS
+                        )
+                        if required_oversight and not required_oversight.issubset(
+                            set(claim_read)
+                        ):
+                            raise AuthorizationError(
+                                "Information barrier: non-stewards cannot remove compliance-oversight or fund-stewards from claim read_acl_groups"
+                            )
+                    payload["acl"] = acl.model_dump(mode="json")
+                    payload["wall_side"] = acl.wall_side.value
+                    payload["read_acl_groups"] = list(acl.read_acl_groups)
+                    preview = Claim(
+                        claim_id="(new)",
+                        subject_id=ent.entity_id,
+                        predicate=inp.predicate,
+                        object_value=inp.object_value,
+                        object_entity_id=inp.object_entity_id,
+                        context_purpose=inp.context_purpose,
+                        scope_type=inp.scope_type,
+                        scope_id=inp.scope_id,
+                        channel=inp.channel,
+                        epistemic_status=inp.epistemic_status,
+                        is_mandatory=inp.is_mandatory,
+                        facets=inp.facets,
+                        provenance=inp.provenance or Claim.model_fields["provenance"].default_factory(),  # type: ignore[misc]
+                        acl=acl,
                     )
-                after = None
-                payload = {"subscription_id": record_id}
-            elif op == "upsert":
-                record_id = record_id or payload.get("subscription_id") or f"sub-{uuid.uuid4().hex[:12]}"
-                payload["subscription_id"] = record_id
-                before_v = self.ledger.latest_version("skill_subscription", record_id)
-                merged = {**(before_v.payload if before_v and before_v.payload else {}), **payload}
-                if not merged.get("requested_by"):
-                    merged["requested_by"] = author.user_id
-                after = SkillSubscription.model_validate(merged).model_dump(mode="json")
-                payload = after
-            else:
-                raise ValidationError(f"Unsupported op {op} for skill_subscription")
-        elif rt == "memory":
-            owner = author.user_id
-            if op == "delete":
+                    record_id = claim_slot_id(preview)
+                    before_v = self.ledger.latest_version("claim", record_id)
+                    after = preview.model_dump(mode="json")
+                elif op == "claim_update":
+                    claim_id = payload.pop("claim_id", None) or (record_id if record_id and "|" not in record_id else None)
+                    if not claim_id:
+                        raise ValidationError("claim_update needs payload.claim_id")
+                    existing = await self.store.get_claim_raw(claim_id) if hasattr(self.store, "get_claim_raw") else None
+                    if existing is None or not self.policy.can_read_claim(author, existing):
+                        raise NotFoundError(f"Claim not found: {claim_id}")
+                    if existing.superseded_at is not None:
+                        raise OptimisticConcurrencyError(f"Claim {claim_id} was already superseded")
+                    patch = ClaimUpdateInput.model_validate(payload)
+                    record_id = claim_slot_id(existing)
+                    before_v = self.ledger.latest_version("claim", record_id)
+                    upd = {k: v for k, v in patch.model_dump(exclude_none=True).items() if k in {"object_value", "epistemic_status", "valid_from", "valid_to", "is_mandatory", "facets"}}
+                    after = existing.model_copy(update=upd).model_dump(mode="json")
+                    payload = {"claim_id": claim_id, **patch.model_dump(mode="json", exclude_none=True)}
+                    before_payload = existing.model_dump(mode="json")
+                    before_v = before_v.model_copy(update={"payload": before_payload}) if before_v else None
+                else:
+                    raise ValidationError(f"Unsupported op {op} for claims")
+            elif rt == "topic" and op == "patch":
+                # Rename, nest, merge or archive: applied through update_topic, which also keeps the
+                # parent/child links of neighbouring topics consistent.
+                record_id = record_id or payload.get("topic_id")
+                payload.pop("topic_id", None)
                 if not record_id:
-                    raise ValidationError("memory delete needs record_id")
-                before_v = self.ledger.latest_version("memory", record_id)
-                after = None
-            elif op == "upsert":
-                inp = MemoryUpsertInput.model_validate({**payload, "memory_id": record_id or payload.get("memory_id")})
-                record_id = inp.memory_id or f"mem-{uuid.uuid4().hex[:12]}"
-                payload = {**inp.model_dump(mode="json"), "memory_id": record_id}
-                before_v = self.ledger.latest_version("memory", record_id)
-                after = {**(before_v.payload if before_v and before_v.payload else {}), **payload, "user_id": owner}
-            else:
-                raise ValidationError(f"Unsupported op {op} for memory")
-            if before_v is not None and before_v.owner_user_id not in (None, owner):
-                raise NotFoundError(f"Memory not found: {record_id}")
-        elif rt == "watchlist":
-            if op != "upsert":
-                raise ValidationError("watchlist supports op 'upsert' only")
-            owner = author.user_id
-            record_id = owner
-            inp_w = WatchlistUpdateInput.model_validate(payload)
-            payload = inp_w.model_dump(mode="json")
-            before_v = self.ledger.latest_version("watchlist", owner)
-            after = {**payload, "user_id": owner}
-        else:  # pragma: no cover - guarded by the RecordType literal
-            raise ValidationError(f"Unknown record type {rt}")
+                    raise ValidationError("topic patch needs record_id")
+                fields = TopicPatchInput.model_validate(payload).model_dump(mode="json", exclude_none=True)
+                before_v = self.ledger.latest_version("topic", record_id)
+                if before_v is None or before_v.payload is None or not can_view_version(self.policy, author, before_v):
+                    raise NotFoundError(f"Topic not found: {record_id}")
+                after = Topic.model_validate({**before_v.payload, **fields}).model_dump(mode="json")
+                self._enforce_owner_group(
+                    rt="topic",
+                    author=author,
+                    after=after,
+                    before_payload=before_v.payload,
+                )
+                payload = {"topic_id": record_id, **fields}
+            elif rt == "vocab_term":
+                # Steward edits to the editable taxonomy (ADR-008): add a term, re-parent, relabel,
+                # approve a proposed term (status active), merge it into another, or deprecate it.
+                if op != "upsert":
+                    raise ValidationError("vocab_term supports op 'upsert' only (deprecate with status instead of deleting)")
+                if not record_id:
+                    vocab, key = payload.get("vocab"), payload.get("key")
+                    if not vocab or not key:
+                        raise ValidationError("vocab_term upsert needs record_id (<vocab>:<key>) or payload.vocab and payload.key")
+                    record_id = term_id_for(normalize_term_key(vocab), normalize_term_key(key))
+                vocab, _, key = record_id.partition(":")
+                before_v = self.ledger.latest_version("vocab_term", record_id)
+                base = before_v.payload if before_v and before_v.payload else None
+                if base is None and hasattr(self.store, "get_vocab_term"):
+                    current = await self.store.get_vocab_term(record_id)
+                    base = current.model_dump(mode="json") if current else None
+                    if base is not None:
+                        before_v = VersionRecord(
+                            record_type="vocab_term",
+                            record_id=record_id,
+                            version_no=0,
+                            change_id="direct",
+                            op="baseline",
+                            recorded_at=ts(),
+                            wall_side="public_side",
+                            read_acl_groups=["firm-all"],
+                            label=record_label("vocab_term", base),
+                            payload=base,
+                        )
+                term = VocabTerm.model_validate({**(base or {}), **payload, "vocab": vocab, "key": key})
+                if hasattr(self.store, "vocabulary_index"):
+                    validate_term_change(term, await self.store.vocabulary_index())
+                after = term.model_dump(mode="json")
+                self._enforce_owner_group(
+                    rt="vocab_term",
+                    author=author,
+                    after=after,
+                    before_payload=base,
+                )
+                payload = after
+            elif rt in ("entity", "knowledge_item", "topic"):
+                model = {"entity": Entity, "knowledge_item": KnowledgeItem, "topic": Topic}[rt]
+                key = {"entity": "entity_id", "knowledge_item": "item_id", "topic": "topic_id"}[rt]
+                if op != "upsert":
+                    raise ValidationError(f"{rt} supports op 'upsert' only (archive with status instead of deleting)")
+                record_id = record_id or payload.get(key)
+                if not record_id:
+                    raise ValidationError(f"{rt} upsert needs {key}")
+                payload[key] = record_id
+                before_v = self.ledger.latest_version(rt, record_id)
+                if before_v is None and rt == "entity" and hasattr(self.store, "get_entity_raw"):
+                    existing_ent = await self.store.get_entity_raw(record_id)
+                    if existing_ent is not None:
+                        ent_dump = existing_ent.model_dump(mode="json")
+                        before_v = VersionRecord(
+                            record_type="entity",
+                            record_id=record_id,
+                            version_no=0,
+                            change_id="direct",
+                            op="baseline",
+                            recorded_at=ts(),
+                            wall_side=wall_value(existing_ent.wall_side),
+                            read_acl_groups=list(existing_ent.read_acl_groups),
+                            label=record_label("entity", ent_dump),
+                            payload=ent_dump,
+                        )
+                if before_v is not None and not can_view_version(self.policy, author, before_v):
+                    raise NotFoundError(f"{rt} not found: {record_id}")
+                before_payload = before_v.payload if before_v and before_v.payload else None
+                merged = {**(before_payload or {}), **payload}
+                after = model.model_validate(merged).model_dump(mode="json")
+                if rt in ("entity", "knowledge_item"):
+                    self._enforce_upsert_acl(
+                        rt=rt,
+                        author=author,
+                        after=after,
+                        before_payload=before_payload,
+                        allow_trusted_write_acl=(allow_trusted_write_acl and rt == "knowledge_item"),
+                    )
+                elif rt == "topic":
+                    self._enforce_owner_group(
+                        rt="topic",
+                        author=author,
+                        after=after,
+                        before_payload=before_payload,
+                    )
+                payload = after
+            elif rt == "skill_subscription":
+                if op == "delete":
+                    record_id = record_id or payload.get("subscription_id")
+                    if not record_id:
+                        raise ValidationError("skill_subscription delete needs record_id or subscription_id")
+                    before_v = self.ledger.latest_version("skill_subscription", record_id)
+                    if before_v is None or before_v.payload is None:
+                        getter = getattr(self.store, "get_skill_subscription_raw", None)
+                        existing_sub = await getter(record_id) if getter is not None else None
+                        if existing_sub is None:
+                            raise NotFoundError(f"Skill subscription not found: {record_id}")
+                        before_v = VersionRecord(
+                            record_type="skill_subscription",
+                            record_id=record_id,
+                            version_no=0,
+                            change_id="direct",
+                            op="baseline",
+                            recorded_at=ts(),
+                            wall_side=wall_value(existing_sub.wall_side),
+                            read_acl_groups=list(existing_sub.read_acl_groups),
+                            label=record_label("skill_subscription", existing_sub.model_dump(mode="json")),
+                            payload=existing_sub.model_dump(mode="json"),
+                        )
+                    if not can_view_version(self.policy, author, before_v):
+                        raise NotFoundError(f"Skill subscription not found: {record_id}")
+                    after = None
+                    payload = {"subscription_id": record_id}
+                elif op == "upsert":
+                    record_id = record_id or payload.get("subscription_id") or f"sub-{uuid.uuid4().hex[:12]}"
+                    payload["subscription_id"] = record_id
+                    before_v = self.ledger.latest_version("skill_subscription", record_id)
+                    if before_v is None:
+                        getter = getattr(self.store, "get_skill_subscription_raw", None)
+                        existing_sub = await getter(record_id) if getter is not None else None
+                        if existing_sub is not None:
+                            sub_dump = existing_sub.model_dump(mode="json")
+                            before_v = VersionRecord(
+                                record_type="skill_subscription",
+                                record_id=record_id,
+                                version_no=0,
+                                change_id="direct",
+                                op="baseline",
+                                recorded_at=ts(),
+                                wall_side=wall_value(existing_sub.wall_side),
+                                read_acl_groups=list(existing_sub.read_acl_groups),
+                                label=record_label("skill_subscription", sub_dump),
+                                payload=sub_dump,
+                            )
+                    if before_v is not None and not can_view_version(self.policy, author, before_v):
+                        raise NotFoundError(f"Skill subscription not found: {record_id}")
+                    before_payload = before_v.payload if before_v and before_v.payload else None
+                    merged = {**(before_payload or {}), **payload}
+                    if not merged.get("requested_by"):
+                        merged["requested_by"] = author.user_id
+                    after = SkillSubscription.model_validate(merged).model_dump(mode="json")
+                    skill_acl = await self._resolve_subscription_skill_acl(after, author)
+                    target_acl = await self._resolve_subscription_target_acl(after, author)
+                    target_write_acl = (
+                        target_acl[2]
+                        if before_payload is None and target_acl is not None
+                        else None
+                    )
+                    self._enforce_upsert_acl(
+                        rt="skill_subscription",
+                        author=author,
+                        after=after,
+                        before_payload=before_payload,
+                        target_write_acl=target_write_acl,
+                    )
+                    sub_wall = wall_value(after.get("wall_side"))
+                    sub_read = [
+                        str(g).strip()
+                        for g in (after.get("read_acl_groups") or [])
+                        if str(g).strip()
+                    ]
+                    for ref_label, ref_acl in (("target", target_acl), ("skill", skill_acl)):
+                        if ref_acl is None:
+                            continue
+                        ref_wall, ref_read_acl, _ref_write_acl = ref_acl
+                        if not wall_allows(sub_wall, ref_wall):
+                            raise AuthorizationError(
+                                f"Information barrier: skill_subscription wall_side ({sub_wall}) cannot be less restrictive than {ref_label} ({ref_wall.value})"
+                            )
+                        ref_has_firm_all = any(g.lower() == "firm-all" for g in ref_read_acl)
+                        if not ref_has_firm_all or ref_wall != WallSide.public_side:
+                            if any(g.lower() == "firm-all" for g in sub_read):
+                                raise AuthorizationError(
+                                    f"Information barrier: cannot assign firm-all read_acl_groups on skill_subscription for restricted {ref_label}"
+                                )
+                            if not set(sub_read).issubset(set(ref_read_acl)):
+                                raise AuthorizationError(
+                                    f"Information barrier: skill_subscription read_acl_groups cannot broaden beyond restricted {ref_label} read_acl_groups"
+                                )
+                    payload = after
+                else:
+                    raise ValidationError(f"Unsupported op {op} for skill_subscription")
+            elif rt == "memory":
+                owner = author.user_id
+                if op == "delete":
+                    if not record_id:
+                        raise ValidationError("memory delete needs record_id")
+                    before_v = self.ledger.latest_version("memory", record_id)
+                    after = None
+                elif op == "upsert":
+                    inp = MemoryUpsertInput.model_validate({**payload, "memory_id": record_id or payload.get("memory_id")})
+                    record_id = inp.memory_id or f"mem-{uuid.uuid4().hex[:12]}"
+                    payload = {**inp.model_dump(mode="json"), "memory_id": record_id}
+                    before_v = self.ledger.latest_version("memory", record_id)
+                    after = {**(before_v.payload if before_v and before_v.payload else {}), **payload, "user_id": owner}
+                else:
+                    raise ValidationError(f"Unsupported op {op} for memory")
+                if before_v is not None and before_v.owner_user_id not in (None, owner):
+                    raise NotFoundError(f"Memory not found: {record_id}")
+            elif rt == "watchlist":
+                if op != "upsert":
+                    raise ValidationError("watchlist supports op 'upsert' only")
+                owner = author.user_id
+                record_id = owner
+                inp_w = WatchlistUpdateInput.model_validate(payload)
+                payload = inp_w.model_dump(mode="json")
+                before_v = self.ledger.latest_version("watchlist", owner)
+                after = {**payload, "user_id": owner}
+            else:  # pragma: no cover - guarded by the RecordType literal
+                raise ValidationError(f"Unknown record type {rt}")
+        except PydanticValidationError as exc:
+            raise ValidationError(f"Invalid {rt} payload: {exc}") from exc
 
         before = before_v.payload if before_v else None
         wall_before = wall_value((before or {}).get("wall_side") or ((before or {}).get("acl") or {}).get("wall_side")) if before else None
@@ -377,7 +972,7 @@ class ChangeSetService:
             read_acl_after=read_after,
             owner_user_id=owner,
         )
-        item.steward_groups = await self._steward_groups(rt, after, before)
+        item.steward_groups = await self._steward_groups(rt, after, before, author=author)
         # The author must be able to see what they change, before and after (no writing across the wall)
         if owner is None and not self._item_visible(author, item):
             raise AuthorizationError("Information barrier: you cannot propose a change to a record you cannot read")
@@ -402,7 +997,11 @@ class ChangeSetService:
                 item.wall_side_before and item.wall_side_after and item.wall_side_before != item.wall_side_after
             ),
             author_is_owner=item.owner_user_id is not None and item.owner_user_id == author.user_id,
-            author_is_steward=bool(author.groups.intersection(item.steward_groups)),
+            author_is_steward=bool(
+                not author.revoked
+                and author.actor_mode != "service"
+                and author.groups.intersection(item.steward_groups)
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -421,10 +1020,12 @@ class ChangeSetService:
         agent_id: str | None = None,
         run_id: str | None = None,
         reverts_change_id: str | None = None,
+        allow_trusted_write_acl: bool = False,
     ) -> ChangeSet:
         cs = await self._build(
             title=title, items=items, principal=principal, reason=reason, kind=kind, source=source,
             agent_id=agent_id, run_id=run_id, reverts_change_id=reverts_change_id,
+            allow_trusted_write_acl=allow_trusted_write_acl,
         )
         self.ledger.save_change_set(cs)
         if cs.approval == "auto":
@@ -459,6 +1060,7 @@ class ChangeSetService:
         agent_id: str | None = None,
         run_id: str | None = None,
         reverts_change_id: str | None = None,
+        allow_trusted_write_acl: bool = False,
     ) -> ChangeSet:
         if principal.revoked:
             raise AuthorizationError("Revoked principal cannot propose changes")
@@ -466,7 +1068,15 @@ class ChangeSetService:
             raise ValidationError("A change set needs at least one item")
         attr = current_attribution.get()
         src = source or (attr.source if attr else "api")
-        prepared = [await self._prepare_item(i, raw, principal) for i, raw in enumerate(items)]
+        prepared = [
+            await self._prepare_item(
+                i,
+                raw,
+                principal,
+                allow_trusted_write_acl=allow_trusted_write_acl,
+            )
+            for i, raw in enumerate(items)
+        ]
         rules = []
         for item in prepared:
             rule = match_rule(self.rules, self._facts(item, kind=kind, source=src, author=principal))
@@ -565,7 +1175,11 @@ class ChangeSetService:
         store = self.store
         rt, op, p = item.record_type, item.op, item.payload
         # Privileged claim edits are applied with the approver's authority; personal records as the owner.
-        applier = merger if merger.groups.intersection(item.steward_groups) else author
+        applier = (
+            merger
+            if (merger.actor_mode != "service" and merger.groups.intersection(item.steward_groups))
+            else author
+        )
         if rt == "entity":
             await store.upsert_entity(Entity.model_validate({**p, "updated_at": ts()}))
         elif rt == "knowledge_item":
@@ -861,7 +1475,11 @@ class ChangeSetService:
     # ------------------------------------------------------------------
 
     def _require_release_manager(self, principal: Principal) -> None:
-        if principal.revoked or not principal.groups.intersection(self.rules.release_manager_groups):
+        if (
+            principal.revoked
+            or principal.actor_mode == "service"
+            or not principal.groups.intersection(self.rules.release_manager_groups)
+        ):
             raise AuthorizationError(
                 "Only release managers can cut releases or move channels: " + ", ".join(self.rules.release_manager_groups)
             )

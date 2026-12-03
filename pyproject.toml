@@ -58,7 +58,13 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-context_core = ["*.yaml"]
+context_core = [
+    "*.yaml",
+    "builtin_skills/**/*",
+    "builtin_skills/*/*.md",
+    "builtin_skills/*/*/*.md",
+    "builtin_skills/*/*/*.json",
+]
 
 [tool.setuptools.package-dir]
 context_core = "packages/core/context_core"

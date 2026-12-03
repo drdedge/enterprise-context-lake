@@ -1,4 +1,5 @@
 import type {
+  WallSide,
   WallSideName,
   WikiPageDTO,
   AdapterConfigDTO,
@@ -6,9 +7,16 @@ import type {
   ApiErrorBody,
   AuthContextState,
   ChangeSetDTO,
+  ChangeSetSummaryDTO,
   ClaimDTO,
   CompareMemoryResponseDTO,
   ConflictSetDTO,
+  CuratorConfigPatchDTO,
+  CuratorConfigResponseDTO,
+  CuratorPatchDTO,
+  CuratorRunRequestDTO,
+  CuratorRunResponseDTO,
+  CuratorStatusResponseDTO,
   DiffDTO,
   EntitiesResponseDTO,
   EntityDetailDTO,
@@ -18,8 +26,17 @@ import type {
   HealthDTO,
   HistoryDTO,
   ImpactResponseDTO,
+  KnowledgeNuggetCreateInputDTO,
   MemoryDTO,
   MemoryNotesResponseDTO,
+  NuggetDetailResponseDTO,
+  NuggetIngestResponseDTO,
+  NuggetKind,
+  NuggetListResponseDTO,
+  NuggetProposeResponseDTO,
+  NuggetStatus,
+  NuggetTriageAction,
+  NuggetTriageResponseDTO,
   PersonaDTO,
   PrincipalMeDTO,
   PromoteMemoryResponseDTO,
@@ -27,6 +44,7 @@ import type {
   ApprovalAgentBoundsDTO,
   ApprovalAgentRunResultDTO,
   ApprovalAgentStatusDTO,
+  SkillBundleDTO,
   SkillChangesFeedDTO,
   SkillContextPackDTO,
   SkillDetailDTO,
@@ -37,9 +55,11 @@ import type {
   StreamResponseDTO,
   TopicDTO,
   TopicsResponseDTO,
+  TraceSourcePlatform,
   UploadResponseDTO,
   WatchlistResponseDTO,
 } from "../types/api";
+import { sanitizeDownloadFilename } from "../utils/skillBundle";
 
 export class ApiError extends Error {
   status: number;
@@ -80,6 +100,75 @@ function buildQuery(
   return qs ? `?${qs}` : "";
 }
 
+function formatApiErrorDetail(detail: unknown): string | null {
+  if (typeof detail === "string") {
+    const trimmed = detail.trim();
+    return trimmed || null;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          const obj = item as { loc?: unknown; msg?: unknown; message?: unknown };
+          const msg =
+            typeof obj.msg === "string"
+              ? obj.msg.trim()
+              : typeof obj.message === "string"
+                ? obj.message.trim()
+                : "";
+          const loc = Array.isArray(obj.loc)
+            ? obj.loc
+                .filter((seg) => typeof seg === "string" || typeof seg === "number")
+                .join(".")
+            : "";
+          if (loc && msg) return `${loc}: ${msg}`;
+          if (msg) return msg;
+          if (loc) return loc;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join("; ") : null;
+  }
+  if (detail && typeof detail === "object") {
+    const obj = detail as { message?: unknown; msg?: unknown };
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return obj.message.trim();
+    }
+    if (typeof obj.msg === "string" && obj.msg.trim()) {
+      return obj.msg.trim();
+    }
+  }
+  return null;
+}
+
+async function extractApiError(response: Response): Promise<ApiError> {
+  let code = "http_error";
+  let message = `HTTP ${response.status}`;
+  try {
+    const raw: unknown = await response.json();
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const body = raw as ApiErrorBody;
+      const errObj =
+        body.error && typeof body.error === "object" && !Array.isArray(body.error)
+          ? (body.error as { code?: unknown; message?: unknown })
+          : null;
+      if (errObj && typeof errObj.code === "string" && errObj.code.trim()) {
+        code = errObj.code.trim();
+      }
+      const errMessage =
+        errObj && typeof errObj.message === "string" && errObj.message.trim()
+          ? errObj.message.trim()
+          : null;
+      message = errMessage || formatApiErrorDetail(body.detail) || message;
+    }
+  } catch {
+    // Ignore non-JSON error body
+  }
+  return new ApiError(response.status, code, message);
+}
+
 async function requestJson<T>(
   path: string,
   auth: AuthContextState,
@@ -97,27 +186,30 @@ async function requestJson<T>(
   });
 
   if (!response.ok) {
-    let code = "http_error";
-    let message = `HTTP ${response.status}`;
-    try {
-      const body = (await response.json()) as ApiErrorBody;
-      code = body.error?.code || code;
-      message = body.error?.message || body.detail || message;
-    } catch {
-      // Ignore non-JSON error body
-    }
-    throw new ApiError(response.status, code, message);
+    throw await extractApiError(response);
   }
 
   const body = (await response.json()) as T;
   if (response.status === 202 && !init?.allow202) {
-    const raw = body as { pending_approval?: { message?: string; change_id?: string } | boolean; change_id?: string };
+    const raw = body as { pending_approval?: { message?: unknown; change_id?: unknown } | boolean; change_id?: unknown };
     const pending = raw.pending_approval;
     if (pending) {
-      const msg =
-        typeof pending === "object" && pending !== null
-          ? pending.message || `Sent for approval as ${pending.change_id || raw.change_id || ""}`
-          : `Sent for approval as ${raw.change_id || ""}`;
+      const pendingMsg =
+        typeof pending === "object" &&
+        pending !== null &&
+        typeof pending.message === "string" &&
+        pending.message.trim()
+          ? pending.message
+          : null;
+      const pendingId =
+        typeof pending === "object" &&
+        pending !== null &&
+        typeof pending.change_id === "string"
+          ? pending.change_id
+          : typeof raw.change_id === "string"
+            ? raw.change_id
+            : "";
+      const msg = pendingMsg || `Sent for approval as ${pendingId}`;
       // The write was filed as a proposed change set that needs approval (ADR-007).
       throw new ApiError(202, "pending_approval", msg.trim());
     }
@@ -665,6 +757,27 @@ export const versionsApi = {
     return requestJson(`/api/v1/history/claim-slots/${enc(subjectId)}`, auth);
   },
 
+  listChangeSets(
+    auth: AuthContextState,
+    params: {
+      status?: string | string[];
+      include_direct?: boolean;
+      limit?: number;
+    } = {},
+  ): Promise<{ change_sets: ChangeSetSummaryDTO[] }> {
+    const statusParam = Array.isArray(params.status)
+      ? params.status.join(",")
+      : params.status;
+    return requestJson<{ change_sets: ChangeSetSummaryDTO[] }>(
+      `/api/v1/change-sets${buildQuery({
+        status: statusParam,
+        include_direct: params.include_direct,
+        limit: params.limit,
+      })}`,
+      auth,
+    );
+  },
+
   async getChangeSet(auth: AuthContextState, changeId: string): Promise<ChangeSetDTO> {
     const res = await requestJson<{ change_set: ChangeSetDTO }>(`/api/v1/change-sets/${enc(changeId)}`, auth);
     return res.change_set;
@@ -823,6 +936,188 @@ export const skillsApi = {
         method: "PUT",
         body: JSON.stringify(patch),
       },
+    );
+  },
+
+  getBundle(auth: AuthContextState, skillId: string): Promise<SkillBundleDTO> {
+    return requestJson<SkillBundleDTO>(
+      `/api/v1/skills/${enc(skillId)}/bundle?format=json`,
+      auth,
+    );
+  },
+
+  getBundleZipUrl(skillId: string): string {
+    return `/api/v1/skills/${enc(skillId)}/bundle?format=zip`;
+  },
+
+  async downloadBundleZip(
+    auth: AuthContextState,
+    skillId: string,
+  ): Promise<{ blob: Blob; filename: string }> {
+    const url = `/api/v1/skills/${enc(skillId)}/bundle?format=zip`;
+    const response = await fetch(url, {
+      method: "GET",
+      headers: buildHeaders(auth, { Accept: "application/zip" }),
+    });
+    if (!response.ok) {
+      throw await extractApiError(response);
+    }
+    const blob = await response.blob();
+    const fallback = sanitizeDownloadFilename(`${skillId}-skill`, "zip");
+    const filename = parseSafeZipFilename(
+      response.headers.get("content-disposition"),
+      fallback,
+    );
+    return { blob, filename };
+  },
+};
+
+function parseSafeZipFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  let extracted = "";
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      extracted = decodeURIComponent(utf8Match[1]);
+    } catch {
+      extracted = utf8Match[1];
+    }
+  } else {
+    const plainMatch = header.match(/filename="?([^";\r\n]+)"?/i);
+    extracted = plainMatch?.[1]?.trim() || "";
+  }
+  if (!extracted) return fallback;
+  // Strip any directory segments before sanitizing stem; always enforce .zip extension
+  const basename = extracted.split(/[\\/]/).pop()?.trim() || "";
+  if (!basename || basename === "." || basename === "..") return fallback;
+  const stem = basename.replace(/\.zip$/i, "").trim();
+  if (!stem || stem === "." || stem === "..") return fallback;
+  return sanitizeDownloadFilename(stem, "zip");
+}
+
+// ---------------------------------------------------------------------------
+// BYO-Traces Knowledge Nuggets (Item 1)
+// ---------------------------------------------------------------------------
+
+export const nuggetsApi = {
+  listNuggets(
+    auth: AuthContextState,
+    params: {
+      status?: NuggetStatus | string;
+      kind?: NuggetKind | string;
+      skill_id?: string;
+      knowledge_item_id?: string;
+      source_platform?: TraceSourcePlatform | string;
+      wall_side?: WallSide | string;
+      limit?: number;
+    } = {},
+  ): Promise<NuggetListResponseDTO> {
+    return requestJson<NuggetListResponseDTO>(
+      `/api/v1/knowledge/nuggets${buildQuery(params)}`,
+      auth,
+    );
+  },
+
+  ingestNugget(
+    auth: AuthContextState,
+    payload: KnowledgeNuggetCreateInputDTO,
+  ): Promise<NuggetIngestResponseDTO> {
+    return requestJson<NuggetIngestResponseDTO>(
+      "/api/v1/knowledge/nuggets",
+      auth,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        extraHeaders: { "X-Change-Source": "ui" },
+      },
+    );
+  },
+
+  getNugget(
+    auth: AuthContextState,
+    nuggetId: string,
+  ): Promise<NuggetDetailResponseDTO> {
+    return requestJson<NuggetDetailResponseDTO>(
+      `/api/v1/knowledge/nuggets/${enc(nuggetId)}`,
+      auth,
+    );
+  },
+
+  proposeNugget(
+    auth: AuthContextState,
+    nuggetId: string,
+  ): Promise<NuggetProposeResponseDTO> {
+    return requestJson<NuggetProposeResponseDTO>(
+      `/api/v1/knowledge/nuggets/${enc(nuggetId)}/propose`,
+      auth,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+        extraHeaders: { "X-Change-Source": "ui" },
+      },
+    );
+  },
+
+  triageNugget(
+    auth: AuthContextState,
+    nuggetId: string,
+    payload: { action: NuggetTriageAction; comment?: string },
+  ): Promise<NuggetTriageResponseDTO> {
+    return requestJson<NuggetTriageResponseDTO>(
+      `/api/v1/knowledge/nuggets/${enc(nuggetId)}/triage`,
+      auth,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          action: payload.action,
+          comment: payload.comment ?? "",
+        }),
+        extraHeaders: { "X-Change-Source": "ui" },
+      },
+    );
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Curator Profile, Scheduler & Fail-Closed OTel Sink (Item 3)
+// ---------------------------------------------------------------------------
+
+export const curatorApi = {
+  getConfig(auth: AuthContextState): Promise<CuratorConfigResponseDTO> {
+    return requestJson<CuratorConfigResponseDTO>("/api/v1/curator/config", auth);
+  },
+
+  updateConfig(
+    auth: AuthContextState,
+    patch: CuratorConfigPatchDTO,
+  ): Promise<CuratorConfigResponseDTO> {
+    return requestJson<CuratorConfigResponseDTO>("/api/v1/curator/config", auth, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  getStatus(auth: AuthContextState): Promise<CuratorStatusResponseDTO> {
+    return requestJson<CuratorStatusResponseDTO>("/api/v1/curator/status", auth);
+  },
+
+  runCurator(
+    auth: AuthContextState,
+    payload: CuratorRunRequestDTO = {},
+  ): Promise<CuratorRunResponseDTO> {
+    return requestJson<CuratorRunResponseDTO>("/api/v1/curator/run", auth, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listPatches(
+    auth: AuthContextState,
+    status?: string,
+  ): Promise<{ patches: CuratorPatchDTO[] }> {
+    return requestJson<{ patches: CuratorPatchDTO[] }>(
+      `/api/v1/curator/patches${buildQuery({ status })}`,
+      auth,
     );
   },
 };

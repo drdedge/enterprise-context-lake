@@ -13,7 +13,6 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from context_agents.curator import BackgroundCurator
 from context_agents.viewport_agent import ViewportContext, ViewportGroundedAgent
 from context_core.compression import canonical_json, ensure_utc
 from context_core.exceptions import (
@@ -86,7 +85,7 @@ def _channel_recorded_as_of(
 
 
 def _is_steward(principal: Principal) -> bool:
-    if principal.revoked:
+    if principal.revoked or principal.actor_mode == "service":
         return False
     return bool(
         principal.groups.intersection({"fund-stewards", "compliance-oversight"})
@@ -211,10 +210,6 @@ class SnapshotCompileBody(BaseModel):
     wall_side: Literal["public_side", "private_side", "above_the_wall"] = "public_side"
 
 
-class CuratorRunBody(BaseModel):
-    wall_side: Literal["public_side", "private_side", "above_the_wall"] | None = None
-
-
 class InboxActionBody(BaseModel):
     rationale: str | None = None
     expected_data_epoch: int | None = None
@@ -335,13 +330,24 @@ async def put_adapters_config(
     request: Request,
     principal: Principal = Depends(_current_principal),
 ) -> dict[str, Any]:
+    if not _is_steward(principal):
+        raise AuthorizationError("Steward authorization required to modify runtime adapter configuration")
     ctx = _get_ctx(request)
-    result = await ctx.registry.swap(
-        store=body.store,
-        retrieval=body.retrieval,
-        llm_mode=body.llm_mode,
-    )
-    ctx.bundle_cache.clear()
+    if ctx.curator_scheduler is not None:
+        async with ctx.curator_scheduler.exclusive_run_guard():
+            result = await ctx.registry.swap(
+                store=body.store,
+                retrieval=body.retrieval,
+                llm_mode=body.llm_mode,
+            )
+            ctx.bundle_cache.clear()
+    else:
+        result = await ctx.registry.swap(
+            store=body.store,
+            retrieval=body.retrieval,
+            llm_mode=body.llm_mode,
+        )
+        ctx.bundle_cache.clear()
     ctx.events.publish(
         "epoch_updated",
         {
@@ -2290,39 +2296,6 @@ async def get_receipt(
     if receipt is None:
         raise NotFoundError("Receipt not found")
     return {"receipt": receipt.model_dump(mode="json")}
-
-
-@router.get("/api/v1/curator/patches")
-async def list_curator_patches(
-    request: Request,
-    status: str = "pending_steward_review",
-    principal: Principal = Depends(_current_principal),
-) -> dict[str, Any]:
-    ctx = _get_ctx(request)
-    patches = await ctx.registry.store.list_curator_patches(principal=principal, status=status)
-    return {"patches": [p.model_dump(mode="json") for p in patches]}
-
-
-@router.post("/api/v1/curator/run")
-async def run_curator(
-    request: Request,
-    body: CuratorRunBody | None = None,
-    principal: Principal = Depends(_current_principal),
-) -> dict[str, Any]:
-    ctx = _get_ctx(request)
-    curator = BackgroundCurator(
-        store=ctx.registry.store,
-        policy=ctx.registry.policy,
-        repo_root=ctx.repo_root,
-    )
-    staleness, created_patches = await curator.run(
-        principal=principal,
-        wall_side=body.wall_side if body else None,
-    )
-    return {
-        "staleness_report": staleness.model_dump(mode="json"),
-        "created_patches": [p.model_dump(mode="json") for p in created_patches],
-    }
 
 
 @router.get("/api/v1/events")

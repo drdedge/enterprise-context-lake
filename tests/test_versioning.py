@@ -311,3 +311,338 @@ async def test_existing_claim_endpoint_still_refuses_unauthorised_writes(api_cli
     assert r.status_code == 403, r.text
     listed = (await api_client.get("/api/v1/change-sets", params={"status": "proposed"}, headers=H(STEWARD))).json()
     assert not any(c["author_id"] == ANALYST for c in listed["change_sets"])
+
+
+@pytest.mark.asyncio
+async def test_forged_service_principal_blocked_from_steward_approval_release_and_triage(
+    api_app: Any,
+) -> None:
+    """Defense-in-depth: a forged service-mode principal carrying fund-stewards + compliance-oversight
+    must never satisfy steward-self, approver_kinds_covered (including wall-crossing), approve,
+    reject (as non-author), cut_release, move_channel, nugget triage, or Context Hub release ops."""
+    from conftest import build_principal_from_fixture
+    from context_core.change_service import ChangeItemInput
+    from context_core.context_hub_service import ContextHubService
+    from context_core.exceptions import AuthorizationError
+    from context_core.models import KnowledgeNuggetCreateInput, Principal
+    from context_core.nuggets import is_steward_principal
+    from context_core.versioning import approver_kinds_covered
+
+    ctx = api_app.state.runtime
+    versions = ctx.registry.versions
+    nuggets = ctx.nuggets
+
+    forged_svc = Principal(
+        user_id="agent:forged-service-escalator",
+        display_name="Forged Service Principal",
+        email="forged@meridian.local",
+        roles=frozenset({"fund_steward", "compliance_reviewer", "managing_director"}),
+        groups=frozenset({"firm-all", "fund-stewards", "compliance-oversight"}),
+        wall_side=WallSide.above_the_wall,
+        auth_mode="local_mock",
+        actor_mode="service",
+    )
+    human_steward = build_principal_from_fixture(STEWARD)
+    human_director = build_principal_from_fixture(DIRECTOR, resolve_overage=True)
+    human_analyst = build_principal_from_fixture(ANALYST)
+
+    # 1. Forged service principal must NOT match steward-self auto-approval
+    cs_svc = await versions.propose(
+        title="Forged service edit",
+        items=[
+            ChangeItemInput(
+                record_type="knowledge_item",
+                op="upsert",
+                record_id=NOTE,
+                payload={"body_markdown": "Service attempted direct steward-self merge."},
+            )
+        ],
+        principal=forged_svc,
+        source="ui",
+    )
+    assert cs_svc.status == "proposed"
+    assert "steward-self" not in cs_svc.rule_ids
+    assert approver_kinds_covered(forged_svc, cs_svc) == []
+
+    # 2. Forged service principal cannot approve or reject another author's ChangeSet
+    cs_other = await versions.propose(
+        title="Analyst edit awaiting review",
+        items=[
+            ChangeItemInput(
+                record_type="knowledge_item",
+                op="upsert",
+                record_id=NOTE,
+                payload={"body_markdown": "Analyst proposed update."},
+            )
+        ],
+        principal=human_analyst,
+        source="ui",
+    )
+    assert cs_other.status == "proposed"
+    assert approver_kinds_covered(forged_svc, cs_other) == []
+    with pytest.raises(AuthorizationError):
+        await versions.approve(cs_other.change_id, forged_svc, "forged approve")
+    with pytest.raises(AuthorizationError):
+        await versions.reject(cs_other.change_id, forged_svc, "forged reject")
+
+    # 3. Wall-crossing ChangeSet (approvers=["group:compliance-oversight", "steward"])
+    cs_wall = await versions.propose(
+        title="Wall crossing edit",
+        items=[
+            ChangeItemInput(
+                record_type="entity",
+                op="upsert",
+                record_id="ent:issuer-cinder-logistics",
+                payload={
+                    "wall_side": "private_side",
+                    "read_acl_groups": ["private-credit-deal-team", "fund-stewards"],
+                },
+            )
+        ],
+        principal=human_steward,
+        source="ui",
+    )
+    assert cs_wall.status == "proposed"
+    assert cs_wall.rule_ids == ["wall-crossing"]
+    assert "group:compliance-oversight" in cs_wall.approvers
+    assert approver_kinds_covered(forged_svc, cs_wall) == []
+    assert "group:compliance-oversight" in approver_kinds_covered(human_director, cs_wall)
+    with pytest.raises(AuthorizationError):
+        await versions.approve(cs_wall.change_id, forged_svc, "forged wall-crossing approve")
+
+    # 4. Release management (cut_release & move_channel) blocked for service-mode principal
+    with pytest.raises(AuthorizationError):
+        await versions.cut_release(forged_svc, notes="forged release")
+    rel = await versions.cut_release(human_steward, notes="legit release")
+    with pytest.raises(AuthorizationError):
+        await versions.move_channel("staging", rel.release_id, forged_svc, "forged promote")
+
+    # 5. Sibling parity: nugget triage & ContextHubService release management blocked
+    assert is_steward_principal(forged_svc) is False
+    ingested = await nuggets.create_nugget(
+        KnowledgeNuggetCreateInput(
+            kind="correction",
+            skill_id="crm-fund-mapping",
+            section_id="procedure",
+            snippet_excerpt="Observed field mismatch",
+            suggested_fix="Clarify CRM fund mapping procedure.",
+            auto_propose=True,
+        ),
+        principal=human_analyst,
+    )
+    nug_id = ingested["nugget"]["nugget_id"]
+    with pytest.raises(AuthorizationError):
+        await nuggets.triage(nug_id, action="approve", principal=forged_svc, comment="forged triage")
+
+    hub = ContextHubService(versions=versions, client=None)
+    with pytest.raises(AuthorizationError):
+        hub._require_release_manager(forged_svc)
+
+
+@pytest.mark.asyncio
+async def test_forged_service_principal_blocked_on_approval_agent_conflicts_adapters_and_fallback_subscriptions(
+    api_client: Any,
+    api_app: Any,
+) -> None:
+    """DEFECT-C2-1, DEFECT-C2-2, ADJACENT-GAP-1, ADJACENT-GAP-2 regression suite."""
+    from conftest import build_principal_from_fixture
+    from context_core.exceptions import AuthorizationError
+    from context_core.models import Principal, SkillSubscriptionInput, WallSide
+    from context_core.policy import PolicyEngine
+    from context_core.skill_context import SkillContextService
+
+    forged_svc_hdrs = mock_headers(STEWARD, actor_mode="service")
+    human_steward_hdrs = H(STEWARD)
+    analyst_hdrs = H(ANALYST)
+
+    # 1. DEFECT-C2-1: Forged service steward blocked from mutating approval agent bounds or triggering sweep
+    before_agent = await api_client.get("/api/v1/skills/approval-agent", headers=human_steward_hdrs)
+    assert before_agent.status_code == 200, before_agent.text
+    orig_max_subs = before_agent.json()["bounds"]["max_active_subscriptions_per_skill"]
+
+    r_bounds = await api_client.put(
+        "/api/v1/skills/approval-agent/bounds",
+        headers=forged_svc_hdrs,
+        json={"max_active_subscriptions_per_skill": 50},
+    )
+    assert r_bounds.status_code == 403, r_bounds.text
+
+    r_run_forged = await api_client.post(
+        "/api/v1/skills/approval-agent/run",
+        headers=forged_svc_hdrs,
+        json={"dry_run": True},
+    )
+    assert r_run_forged.status_code == 403, r_run_forged.text
+
+    after_agent = await api_client.get("/api/v1/skills/approval-agent", headers=human_steward_hdrs)
+    assert after_agent.status_code == 200
+    assert after_agent.json()["bounds"]["max_active_subscriptions_per_skill"] == orig_max_subs
+
+    # Legitimate human steward operating bounded agent:subscription-approver still succeeds
+    r_run_legit = await api_client.post(
+        "/api/v1/skills/approval-agent/run",
+        headers=human_steward_hdrs,
+        json={"dry_run": True},
+    )
+    assert r_run_legit.status_code == 200, r_run_legit.text
+    assert r_run_legit.json()["dry_run"] is True
+    assert after_agent.json()["agent_id"] == "agent:subscription-approver"
+
+    # 2. ADJACENT-GAP-2: PUT /api/v1/config/adapters blocks forged service steward & non-steward, allows human steward
+    r_swap_forged = await api_client.put(
+        "/api/v1/config/adapters",
+        headers=forged_svc_hdrs,
+        json={"store": "okf_markdown_vault"},
+    )
+    assert r_swap_forged.status_code == 403, r_swap_forged.text
+
+    r_swap_analyst = await api_client.put(
+        "/api/v1/config/adapters",
+        headers=analyst_hdrs,
+        json={"store": "okf_markdown_vault"},
+    )
+    assert r_swap_analyst.status_code == 403, r_swap_analyst.text
+
+    # 3. DEFECT-C2-2: Forged service steward blocked from conflict resolution, privileged claims, and inbox approve/reject
+    #    across BOTH SQLite and OKF Markdown Vault adapters; non-privileged observations still succeed (201).
+    for store_name in ("sqlite_bitemporal", "okf_markdown_vault"):
+        r_sw = await api_client.put(
+            "/api/v1/config/adapters",
+            headers=human_steward_hdrs,
+            json={"store": store_name},
+        )
+        assert r_sw.status_code == 200, r_sw.text
+
+        # Find an open conflict to attempt resolving
+        r_conflicts = await api_client.get("/api/v1/conflicts?status=open", headers=human_steward_hdrs)
+        assert r_conflicts.status_code == 200, r_conflicts.text
+        open_conflicts = r_conflicts.json()["conflicts"]
+        assert open_conflicts, f"Expected at least one open conflict on {store_name}"
+        cs_target = open_conflicts[0]
+        winning_cid = cs_target["claim_ids"][0]
+
+        r_resolve = await api_client.post(
+            f"/api/v1/conflicts/{q(cs_target['conflict_set_id'])}/resolve",
+            headers=forged_svc_hdrs,
+            json={"winning_claim_id": winning_cid, "rationale": "forged service resolve"},
+        )
+        assert r_resolve.status_code == 403, f"{store_name}: {r_resolve.text}"
+
+        # Privileged claim write (approved_fact / force_supersede) -> 403
+        r_priv_claim = await api_client.post(
+            "/api/v1/claims",
+            headers=forged_svc_hdrs,
+            json={
+                "subject_id": "ent:fam-alpha-credit",
+                "predicate": "policy_statement",
+                "object_value": f"Forged service privileged claim on {store_name}",
+                "epistemic_status": "approved_fact",
+                "force_supersede": True,
+                "source_uri": "https://internal.firm.example/forged",
+            },
+        )
+        assert r_priv_claim.status_code == 403, f"{store_name}: {r_priv_claim.text}"
+
+        # Non-privileged service observation still succeeds (201)
+        r_obs_claim = await api_client.post(
+            "/api/v1/claims",
+            headers=forged_svc_hdrs,
+            json={
+                "subject_id": "ent:fam-alpha-credit",
+                "predicate": f"service_observation_{store_name}",
+                "object_value": f"Non-privileged service observation on {store_name}",
+                "epistemic_status": "unverified_observation",
+                "is_mandatory": False,
+                "force_supersede": False,
+                "source_uri": "https://internal.firm.example/obs",
+            },
+        )
+        assert r_obs_claim.status_code == 201, f"{store_name}: {r_obs_claim.text}"
+        obs_claim_id = r_obs_claim.json()["claim"]["claim_id"]
+
+        # Inbox approve & reject by forged service steward -> 403
+        r_inbox_approve = await api_client.post(
+            f"/api/v1/inbox/{q(obs_claim_id)}/approve",
+            headers=forged_svc_hdrs,
+            json={"rationale": "forged approve"},
+        )
+        assert r_inbox_approve.status_code == 403, f"{store_name}: {r_inbox_approve.text}"
+
+        r_inbox_reject = await api_client.post(
+            f"/api/v1/inbox/{q(obs_claim_id)}/reject",
+            headers=forged_svc_hdrs,
+            json={"rationale": "forged reject"},
+        )
+        assert r_inbox_reject.status_code == 403, f"{store_name}: {r_inbox_reject.text}"
+
+    # Restore sqlite_bitemporal
+    r_restore = await api_client.put(
+        "/api/v1/config/adapters",
+        headers=human_steward_hdrs,
+        json={"store": "sqlite_bitemporal"},
+    )
+    assert r_restore.status_code == 200, r_restore.text
+
+    # 4. Direct PolicyEngine.authorize_write unit checks across all 4 privileged flags
+    ctx = api_app.state.runtime
+    forged_svc = Principal(
+        user_id="user:forged-service-steward",
+        display_name="Forged Service Steward",
+        email="forged-service@firm.example",
+        roles=frozenset({"fund_steward", "compliance_reviewer", "managing_director"}),
+        groups=frozenset({"firm-all", "fund-stewards", "compliance-oversight"}),
+        wall_side=WallSide.above_the_wall,
+        auth_mode="local_mock",
+        actor_mode="service",
+    )
+    human_steward = build_principal_from_fixture(STEWARD)
+    ent = await ctx.registry.store.get_entity("ent:fam-alpha-credit", principal=human_steward)
+    assert ent is not None
+    policy = PolicyEngine()
+    for kwargs in (
+        {"epistemic_status": "approved_fact", "force_supersede": False},
+        {"epistemic_status": "unverified_observation", "force_supersede": False, "is_mandatory": True},
+        {"epistemic_status": "unverified_observation", "force_supersede": True},
+        {"epistemic_status": "unverified_observation", "force_supersede": False, "resolving_conflict": True},
+    ):
+        with pytest.raises(AuthorizationError):
+            policy.authorize_write(
+                forged_svc,
+                target_entity=ent,
+                scope_type="firm",
+                **kwargs,
+            )
+
+    # 5. ADJACENT-GAP-1: SkillContextService non-versioned fallback rejects forged service steward
+    fallback_skills = SkillContextService(
+        get_store=lambda: ctx.registry.store,
+        get_policy=lambda: ctx.registry.policy,
+        get_versions=lambda: None,
+        get_event_log=lambda: ctx.skills.event_log,
+    )
+    with pytest.raises(AuthorizationError):
+        await fallback_skills.subscribe(
+            "crm-fund-mapping",
+            SkillSubscriptionInput(
+                target_type="knowledge_item",
+                target_id=NOTE,
+                rationale="forged fallback subscribe",
+            ),
+            principal=forged_svc,
+        )
+    # Seed a subscription as human steward in fallback mode, then confirm forged service steward cannot unsubscribe
+    sub_res = await fallback_skills.subscribe(
+        "crm-fund-mapping",
+        SkillSubscriptionInput(
+            target_type="knowledge_item",
+            target_id=NOTE,
+            rationale="human steward fallback subscribe",
+        ),
+        principal=human_steward,
+    )
+    sub_id = sub_res["subscription"]["subscription_id"]
+    with pytest.raises(AuthorizationError):
+        await fallback_skills.unsubscribe("crm-fund-mapping", sub_id, principal=forged_svc)
+    await fallback_skills.unsubscribe("crm-fund-mapping", sub_id, principal=human_steward)
+
+

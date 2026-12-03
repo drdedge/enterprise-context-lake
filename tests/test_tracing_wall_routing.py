@@ -241,3 +241,49 @@ async def test_curator_run_never_exports(api_client: httpx.AsyncClient) -> None:
     assert resp.status_code < 500
     assert LANGSMITH_EXPORTER.get_finished_spans() == ()
     assert any(s.name == "curator.run" for s in INTERNAL_EXPORTER.get_finished_spans())
+
+
+async def test_dynamic_sink_coexists_with_langsmith_and_internal_exporters(
+    api_client: httpx.AsyncClient,
+) -> None:
+    """DynamicWallFilteredSink shares TRACE_WALLS cleanly without clobbering LANGSMITH_EXPORTER."""
+    dynamic_exporter = InMemorySpanExporter()
+    provider_before = trace.get_tracer_provider()
+    try:
+        status = ct.configure_dynamic_otlp_sink(
+            enabled=True,
+            otlp_endpoint="https://otel.example.com/v1/traces",
+            service_name="coexistence-test",
+            allow_content=False,
+            delegate=SimpleSpanProcessor(dynamic_exporter),
+            reset_counters=True,
+        )
+        assert status["active"] is True
+        assert status["wall_filter_enforced"] is True
+        assert trace.get_tracer_provider() is provider_before
+
+        # Public request reaches BOTH LANGSMITH_EXPORTER and DynamicWallFilteredSink
+        r_pub = await api_client.get(
+            "/api/v1/entities",
+            headers=mock_headers("user:public-analyst"),
+        )
+        assert r_pub.status_code == 200
+        assert LANGSMITH_EXPORTER.get_finished_spans(), "LANGSMITH_EXPORTER must still receive public_side spans"
+        assert dynamic_exporter.get_finished_spans(), "DynamicWallFilteredSink must receive public_side spans"
+
+        # Private / steward curator run reaches ONLY INTERNAL_EXPORTER (dropped by BOTH filtered sinks)
+        LANGSMITH_EXPORTER.clear()
+        INTERNAL_EXPORTER.clear()
+        dynamic_exporter.clear()
+        r_cur = await api_client.post(
+            "/api/v1/curator/run",
+            json={},
+            headers=mock_headers("user:fund-steward"),
+        )
+        assert r_cur.status_code == 200
+        assert LANGSMITH_EXPORTER.get_finished_spans() == ()
+        assert dynamic_exporter.get_finished_spans() == ()
+        assert any(s.name == "curator.run" for s in INTERNAL_EXPORTER.get_finished_spans())
+    finally:
+        ct.get_dynamic_otlp_sink().disable(reset_counters=True)
+

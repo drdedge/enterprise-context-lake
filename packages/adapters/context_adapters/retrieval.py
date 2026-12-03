@@ -105,7 +105,10 @@ class _BaseRetriever:
         """Fetch identifiers for many entities in one store call (falls back to one call per entity)."""
         bulk = getattr(self.store, "list_identifiers_for", None)
         if bulk is not None:
-            return await bulk(list(entity_ids), as_of=as_of, recorded_as_of=recorded_as_of)
+            try:
+                return await bulk(list(entity_ids), as_of=as_of, recorded_as_of=recorded_as_of)
+            except AttributeError:
+                pass
         return {
             eid: await self.store.list_identifiers(eid, as_of=as_of, recorded_as_of=recorded_as_of)
             for eid in entity_ids
@@ -437,8 +440,11 @@ class LexicalManifestRetriever(_BaseRetriever):
         # Optional FTS5 boost (still strictly intersected against caller-authorized slice!)
         fts_boost: dict[tuple[str, str], float] = {}
         if hasattr(self.store, "fts_search"):
-            for doc_type, doc_id, fts_score in await self.store.fts_search(q_raw, limit=150):  # type: ignore[attr-defined]
-                fts_boost[(doc_type, doc_id)] = fts_score
+            try:
+                for doc_type, doc_id, fts_score in await self.store.fts_search(q_raw, limit=150):  # type: ignore[attr-defined]
+                    fts_boost[(doc_type, doc_id)] = fts_score
+            except AttributeError:
+                pass
 
         rg_stems: set[str] = set()
         if self._rg_bin and self._rg_search_root and self._rg_search_root.is_dir():

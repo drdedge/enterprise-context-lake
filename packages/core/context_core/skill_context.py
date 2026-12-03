@@ -23,7 +23,18 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from context_core.compression import ensure_utc, format_utc, lf_sha256_text, utc_now
+from context_core.builtin_skills import (
+    coerce_include_tools,
+    collect_store_skill_identities,
+    load_builtin_skill_items,
+)
+from context_core.compression import (
+    ensure_utc,
+    format_utc,
+    lf_sha256_text,
+    normalize_lf_text,
+    utc_now,
+)
 from context_core.events import (
     EVENT_CONFLICT_OPENED,
     EVENT_PROPOSAL_CREATED,
@@ -83,6 +94,53 @@ def normalize_skill_slug(skill_id: str) -> str:
     return s
 
 
+_SAFE_CONTEXT_FILE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _safe_context_filename(raw: str) -> str:
+    clean = _SAFE_CONTEXT_FILE_RE.sub("-", (raw or "item").strip()).strip("-")
+    return clean or "item"
+
+
+def render_skill_context_files(
+    slug: str,
+    principal: Principal,
+    pack: dict[str, Any],
+) -> dict[str, str]:
+    """Deterministically materialize ``context/index.md`` and ``context/<sub_id>.md`` (LF-only, no timestamps).
+
+    Shared across FastMCP ``LakeSkillProvider`` and REST ``GET /api/v1/skills/{id}/bundle`` so
+    per-file SHA-256 digests stay byte-for-byte identical across MCP and downloadable bundles.
+    """
+    items = list(pack.get("items") or [])
+    files: dict[str, str] = {}
+    index_lines = [
+        f"# Subscribed Context Index: `{slug}`",
+        "",
+        f"- **Wall Side:** `{principal.wall_side.value}`",
+        f"- **Active Subscribed Items:** {len(items)}",
+        "",
+    ]
+    if items:
+        index_lines.append("| File | Type | Target | Mode | Label |")
+        index_lines.append("|---|---|---|---|---|")
+        for entry in items:
+            fname = f"context/{_safe_context_filename(str(entry['subscription_id']))}.md"
+            md = normalize_lf_text(str(entry.get("markdown") or ""))
+            if md and not md.endswith("\n"):
+                md = md + "\n"
+            files[fname] = md
+            pin_mode = (entry.get("pin") or {}).get("pin_mode", "live")
+            label = str(entry.get("label") or entry["target_id"]).replace("|", "/")
+            index_lines.append(
+                f"| `{fname}` | `{entry['target_type']}` | `{entry['target_id']}` | `{pin_mode}` | {label} |"
+            )
+    else:
+        index_lines.append("_No active authorized context subscriptions for this caller._")
+    files["context/index.md"] = normalize_lf_text("\n".join(index_lines).strip() + "\n")
+    return dict(sorted(files.items()))
+
+
 def extract_markdown_sections(
     markdown: str, section_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -115,7 +173,36 @@ def extract_markdown_sections(
             }
         )
 
+    fence_char: str | None = None
+    fence_len: int = 0
+    _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+
     for idx, line in enumerate(lines, start=1):
+        if fence_char is not None:
+            # Closing fence: up to 3 leading spaces, >= fence_len of same char, only optional trailing spaces
+            stripped_leading = line.lstrip(" ")
+            leading_spaces = len(line) - len(stripped_leading)
+            if (
+                leading_spaces <= 3
+                and stripped_leading.startswith(fence_char * fence_len)
+                and stripped_leading.rstrip(" \t").strip(fence_char) == ""
+            ):
+                fence_char = None
+                fence_len = 0
+            cur_lines.append(line)
+            continue
+
+        fm = _FENCE_OPEN_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            info = fm.group(2)
+            # CommonMark: info string for backtick fences cannot contain backticks
+            if marker[0] != "`" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                cur_lines.append(line)
+                continue
+
         m = _HEADING_RE.match(line)
         if m:
             _flush(idx - 1)
@@ -370,6 +457,56 @@ class SkillContextService:
     # Skill catalog & resolution (strictly caller-authorized)
     # ------------------------------------------------------------------
 
+    def _authorized_builtin_skill_items(self, principal: Principal) -> list[KnowledgeItem]:
+        """Return policy-authorized packaged built-in skills without mutating store state."""
+        out: list[KnowledgeItem] = []
+        for item in load_builtin_skill_items():
+            if self.policy.can_read_record(
+                principal,
+                wall_side=item.wall_side,
+                read_acl_groups=item.read_acl_groups,
+            ):
+                out.append(item)
+        return out
+
+    async def _missing_authorized_builtin_skill_items(
+        self,
+        principal: Principal,
+        *,
+        already_present_slugs: set[str] | None = None,
+        target_id: str | None = None,
+    ) -> list[KnowledgeItem]:
+        """Return authorized packaged built-in skills that do NOT already exist in the store.
+
+        Checks store existence across all walls and ACLs server-side (read-only, zero writes)
+        so steward ACL restrictions or private-side elevations are never bypassed by fallback.
+        """
+        target_lower = target_id.lower() if target_id is not None else None
+        candidates: list[KnowledgeItem] = []
+        for item in self._authorized_builtin_skill_items(principal):
+            norm_slug = normalize_skill_slug(item.slug)
+            if already_present_slugs is not None and norm_slug in already_present_slugs:
+                continue
+            if target_lower is not None and not (
+                item.item_id.lower() == target_lower or item.slug.lower() == target_lower
+            ):
+                continue
+            candidates.append(item)
+        if not candidates:
+            return []
+        store_ids, store_slugs = await collect_store_skill_identities(self.store)
+        out: list[KnowledgeItem] = []
+        for item in candidates:
+            norm_slug = normalize_skill_slug(item.slug)
+            if (
+                item.item_id.lower() in store_ids
+                or item.slug.lower() in store_slugs
+                or norm_slug in store_slugs
+            ):
+                continue
+            out.append(item)
+        return out
+
     async def list_skills(self, principal: Principal) -> list[ResolvedSkill]:
         eff = await self._check_active_principal(principal)
         items = await self.store.list_knowledge_items(principal=eff, kind="skill_procedure")
@@ -385,6 +522,12 @@ class SkillContextService:
         for s, ent in ent_by_slug.items():
             if s not in by_slug:
                 by_slug[s] = ResolvedSkill(slug=s, item=None, entity=ent)
+        for builtin_item in await self._missing_authorized_builtin_skill_items(
+            eff, already_present_slugs=set(by_slug.keys())
+        ):
+            s = normalize_skill_slug(builtin_item.slug)
+            if s not in by_slug:
+                by_slug[s] = ResolvedSkill(slug=s, item=builtin_item, entity=ent_by_slug.get(s))
         return [by_slug[k] for k in sorted(by_slug)]
 
     async def resolve_skill(self, skill_id: str, principal: Principal) -> ResolvedSkill | None:
@@ -535,6 +678,11 @@ class SkillContextService:
                 ),
                 None,
             )
+            if matched is None:
+                fallback_items = await self._missing_authorized_builtin_skill_items(
+                    principal, target_id=target_id
+                )
+                matched = fallback_items[0] if fallback_items else None
             if matched is None:
                 raise NotFoundError("Target knowledge item not found")
             return (
@@ -704,7 +852,7 @@ class SkillContextService:
             }
 
         # Fallback if versioning service is not configured: stewards only
-        if not eff.groups.intersection(set(write_acl)):
+        if eff.actor_mode == "service" or not eff.groups.intersection(set(write_acl)):
             raise AuthorizationError("Only stewards may directly modify skill subscriptions")
         saved = await self.store.upsert_skill_subscription(sub)
         await self.notify_skill_change(
@@ -804,7 +952,7 @@ class SkillContextService:
                 "subscription_id": subscription_id,
             }
 
-        if not eff.groups.intersection(set(existing.write_acl_groups)):
+        if eff.actor_mode == "service" or not eff.groups.intersection(set(existing.write_acl_groups)):
             raise AuthorizationError("Only stewards may directly delete skill subscriptions")
         await self.store.delete_skill_subscription(subscription_id)
         await self.notify_skill_change(
@@ -925,6 +1073,11 @@ class SkillContextService:
                 ),
                 None,
             )
+            if ki is None:
+                fallback_items = await self._missing_authorized_builtin_skill_items(
+                    principal, target_id=sub.target_id
+                )
+                ki = fallback_items[0] if fallback_items else None
             if ki is None:
                 return None
 
@@ -1302,7 +1455,9 @@ class SkillContextService:
             "skill_id": skill.slug,
             "display_name": skill.display_name,
             "description": skill.description,
-            "include_tools": list((skill.item.metadata if skill.item else {}).get("include_tools", [])),
+            "include_tools": coerce_include_tools(
+                (skill.item.metadata if skill.item else {}).get("include_tools")
+            ),
             "skill_md": skill.item.body_markdown if (include_skill_md and skill.item) else None,
             "resource_uris": {
                 "skill_md": f"skill://{skill.slug}/SKILL.md",

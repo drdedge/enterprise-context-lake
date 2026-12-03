@@ -2,7 +2,7 @@
 
 Attribution: callers say who is writing with optional headers, which the middleware below copies
 into every version recorded during the request:
-  X-Change-Source: ui | api | harness | agent | upload
+  X-Change-Source: ui | api | harness | agent | skill | nugget | upload
   X-Agent-Id:      the agent or harness identity
   X-Run-Id:        the run (trace) id, e.g. a LangSmith run
 Without headers the source is inferred from the path (MCP -> harness, agent/curator -> agent,
@@ -20,9 +20,11 @@ from context_core.exceptions import ValidationError
 from context_core.models import Principal
 from context_core.versioning import RECORD_TYPES, Attribution, ChangeItemInput, current_attribution
 
+from context_core.nuggets import strictest_wall
+
 router = APIRouter()
 
-_SOURCES = {"ui", "api", "harness", "agent", "upload"}
+_SOURCES = {"ui", "api", "harness", "agent", "skill", "nugget", "upload"}
 
 
 def _infer_source(path: str) -> str:
@@ -96,12 +98,12 @@ async def _after_write(request: Request, reason: str, cs: Any | None = None) -> 
         for idx, item in enumerate(getattr(cs, "items", [])):
             rt = item.record_type
             rec = item.after or item.before or {}
-            wall_raw = item.wall_side_after or item.wall_side_before or "public_side"
-            try:
-                wall = WallSide(wall_raw)
-            except Exception:
-                wall = WallSide.public_side
-            acl = list(item.read_acl_after or rec.get("read_acl_groups") or ["firm-all"])
+            wall = strictest_wall(item.wall_side_after, item.wall_side_before)
+            acl = list(
+                item.read_acl_after
+                or rec.get("read_acl_groups")
+                or (["firm-all"] if wall == WallSide.public_side else ["compliance-oversight"])
+            )
             mut_id = f"{cs.change_id}:{idx}:{rt}"
             if rt == "skill_subscription":
                 sk_id = str(rec.get("skill_id") or "")
@@ -145,6 +147,9 @@ async def _after_write(request: Request, reason: str, cs: Any | None = None) -> 
                         resources_list_changed=(rt == "knowledge_item" and rec.get("knowledge_kind") == "skill_procedure"),
                         mutation_id=mut_id,
                     )
+    nuggets_svc = getattr(ctx, "nuggets", None)
+    if nuggets_svc is not None and cs is not None and getattr(cs, "status", None) == "merged":
+        await nuggets_svc.sync_status_for_change_set(cs.change_id, cs.status)
     return epochs.data_epoch
 
 
@@ -183,16 +188,22 @@ async def create_change_set(body: ChangeSetCreateBody, request: Request, princip
         if skills_svc is not None:
             from context_core.models import WallSide
 
-            walls = [
-                WallSide(it.wall_side_after or it.wall_side_before or "public_side")
+            item_walls = [
+                strictest_wall(it.wall_side_after, it.wall_side_before)
                 for it in cs.items
             ]
-            env_wall = WallSide.private_side if any(w == WallSide.private_side for w in walls) else WallSide.public_side
+            env_wall = strictest_wall(*item_walls)
+            strictest_items = [it for it, w in zip(cs.items, item_walls) if w == env_wall]
             acls = sorted(
                 {
                     g
-                    for it in cs.items
-                    for g in (it.read_acl_after or (it.after or {}).get("read_acl_groups") or ["firm-all"])
+                    for it in strictest_items
+                    for g in (
+                        it.read_acl_after
+                        or (it.after or {}).get("read_acl_groups")
+                        or (it.before or {}).get("read_acl_groups")
+                        or (["firm-all"] if env_wall == WallSide.public_side else ["compliance-oversight"])
+                    )
                 }
             )
             sk_id = next(
@@ -208,7 +219,8 @@ async def create_change_set(body: ChangeSetCreateBody, request: Request, princip
                 skill_id=sk_id,
                 scope_summary={"item_count": len(cs.items), "wall_side": env_wall.value},
                 wall_side=env_wall,
-                read_acl_groups=acls or ["firm-all"],
+                read_acl_groups=acls
+                or (["firm-all"] if env_wall == WallSide.public_side else ["compliance-oversight"]),
             )
     return {"change_set": svc.view(cs, principal)}
 
@@ -241,6 +253,10 @@ async def get_change_set(change_id: str, request: Request, principal: Principal 
 @router.post("/api/v1/change-sets/{change_id}/approve")
 async def approve_change_set(change_id: str, body: DecisionBody, request: Request, principal: Principal = Depends(_principal)) -> dict[str, Any]:
     svc = _svc(request)
+    svc.get(change_id, principal)
+    nuggets_svc = getattr(_ctx(request), "nuggets", None)
+    if nuggets_svc is not None:
+        await nuggets_svc.enforce_approval_dual_control(change_id, principal)
     cs = await svc.approve(change_id, principal, body.comment)
     if cs.status == "merged":
         await _after_write(request, "change_set_merged", cs=cs)
@@ -251,6 +267,9 @@ async def approve_change_set(change_id: str, body: DecisionBody, request: Reques
 async def reject_change_set(change_id: str, body: DecisionBody, request: Request, principal: Principal = Depends(_principal)) -> dict[str, Any]:
     svc = _svc(request)
     cs = await svc.reject(change_id, principal, body.comment)
+    nuggets_svc = getattr(_ctx(request), "nuggets", None)
+    if nuggets_svc is not None and cs.status == "rejected":
+        await nuggets_svc.sync_status_for_change_set(cs.change_id, cs.status)
     return {"change_set": svc.view(cs, principal)}
 
 

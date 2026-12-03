@@ -6,14 +6,17 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import yaml
+
 from context_core.bitemporal import claim_collision_key, claims_conflict, is_claim_visible
-from context_core.compression import ensure_utc, lf_sha256_file, to_posix_path, utc_now
+from context_core.compression import ensure_utc, lf_sha256_file, normalize_lf_text, to_posix_path, utc_now
 from context_core.exceptions import (
     AuthenticationError,
     NotFoundError,
     OptimisticConcurrencyError,
     ValidationError,
 )
+from context_core.frontmatter import extract_frontmatter_wall_side
 from context_core.models import (
     Claim,
     ClaimACL,
@@ -49,14 +52,6 @@ def prepare_incoming_claim(
             )
 
     now = utc_now()
-    prov = (payload.provenance or Provenance()).model_copy(deep=True)
-    if prov.evidence_uri is not None:
-        prov.evidence_uri = validate_no_ssrf(prov.evidence_uri)
-        if prov.evidence_uri and not prov.content_sha256 and repo_root is not None:
-            candidate = repo_root / prov.evidence_uri
-            if candidate.is_file():
-                prov.content_sha256 = lf_sha256_file(candidate)
-
     acl = (payload.acl or ClaimACL()).model_copy(deep=True)
     # Never allow a claim on a private_side / above_the_wall entity to downgrade its wall_side to public_side
     if payload.wall_side is None and target_entity.wall_side != WallSide.public_side:
@@ -67,6 +62,19 @@ def prepare_incoming_claim(
         raise ValidationError(
             f"Claim wall_side ({acl.wall_side.value}) cannot be less restrictive than target entity ({target_entity.wall_side.value})"
         )
+
+    prov = (payload.provenance or Provenance()).model_copy(deep=True)
+    if prov.evidence_uri is not None:
+        prov.evidence_uri = validate_no_ssrf(prov.evidence_uri)
+        if prov.evidence_uri and not prov.content_sha256 and repo_root is not None:
+            candidate = _resolve_evidence_file(
+                prov.evidence_uri,
+                (repo_root,),
+                expected_wall=acl.wall_side,
+                allowed_top_dirs=("fixtures",),
+            )
+            if candidate is not None:
+                prov.content_sha256 = lf_sha256_file(candidate)
 
     if payload.scope_type in ("user", "user_x_skill"):
         if payload.scope_type == "user" and not payload.scope_id:
@@ -248,11 +256,51 @@ def compute_watchlist_alerts(
     return alerts
 
 
-def _resolve_evidence_file(ev_uri: str, search_roots: Sequence[Path]) -> Path | None:
+def _extract_disk_wall_side(path: Path) -> WallSide | None:
+    return extract_frontmatter_wall_side(path)
+
+
+def _resolve_evidence_file(
+    ev_uri: str,
+    search_roots: Sequence[Path],
+    *,
+    expected_wall: WallSide | None = None,
+    allowed_top_dirs: tuple[str, ...] | None = None,
+) -> Path | None:
+    if not ev_uri or any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in ev_uri):
+        return None
+    if "\\" in ev_uri:
+        return None
+    cleaned = to_posix_path(ev_uri.strip())
+    if not cleaned or "://" in cleaned:
+        return None
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"):
+        return None
+    if any(seg in ("", "..") for seg in cleaned.split("/")):
+        return None
     for root in search_roots:
-        candidate = root / ev_uri
-        if candidate.is_file():
-            return candidate
+        try:
+            root_resolved = root.resolve()
+            raw_candidate = root_resolved / cleaned
+            if raw_candidate.is_symlink():
+                continue
+            candidate = raw_candidate.resolve()
+        except OSError:
+            continue
+        if not candidate.is_relative_to(root_resolved):
+            continue
+        rel_parts = candidate.relative_to(root_resolved).parts
+        if not rel_parts or any(p.startswith(".") for p in rel_parts) or rel_parts[0] == "runtime":
+            continue
+        if allowed_top_dirs is not None and rel_parts[0] not in allowed_top_dirs:
+            continue
+        if not candidate.is_file():
+            continue
+        if expected_wall is not None:
+            disk_wall = _extract_disk_wall_side(candidate)
+            if disk_wall is not None and not wall_allows(expected_wall, disk_wall):
+                continue
+        return candidate
     return None
 
 
@@ -279,7 +327,12 @@ def compute_sha_staleness(
         if not ev_uri or not expected_sha or "://" in ev_uri:
             continue
         checked += 1
-        target_path = _resolve_evidence_file(ev_uri, roots)
+        target_path = _resolve_evidence_file(
+            ev_uri,
+            roots,
+            expected_wall=c.acl.wall_side,
+            allowed_top_dirs=("fixtures",),
+        )
         if target_path is None:
             stale_items.append(
                 StalenessItem(
@@ -311,7 +364,13 @@ def compute_sha_staleness(
         if not ki.source_path or not ki.content_sha256 or "://" in ki.source_path:
             continue
         checked += 1
-        target_path = _resolve_evidence_file(ki.source_path, roots)
+        # KnowledgeItem sources are strictly resolved against base_dir (repo_root), never OKF vault_dir
+        target_path = _resolve_evidence_file(
+            ki.source_path,
+            (base_dir,),
+            expected_wall=ki.wall_side,
+            allowed_top_dirs=("fixtures",),
+        )
         if target_path is None:
             stale_items.append(
                 StalenessItem(

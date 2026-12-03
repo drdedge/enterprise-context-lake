@@ -1,0 +1,34 @@
+{
+  "kind": "correction",
+  "title": "Clarify fund_family granularity check for legacy CRM aliases",
+  "trace_id": "tr_example_001",
+  "trace_url": "https://smith.langchain.com/public/example-run/r",
+  "source_platform": "langsmith",
+  "skill_id": "crm-fund-mapping",
+  "knowledge_item_id": "kf:skill-crm-fund-mapping",
+  "entity_key": null,
+  "section_id": "step-by-step-procedure",
+  "snippet_excerpt": "Agent mapped an incoming CRM opportunity to a Cayman legal vehicle instead of the parent fund_family entity because the alias lookup skipped renamed_from lineage.",
+  "suggested_fix": "Before creating or updating a Salesforce opportunity mapping, always follow `renamed_from` bitemporal lineage to the canonical `fund_family` entity and reject `legal_vehicle` or `consolidated_group` targets.",
+  "clarifications": [
+    {
+      "question": "Does this rule apply across all CRM opportunity workflows or only a single fund family?",
+      "answer": "It applies across all CRM opportunity workflows at the fund_family granularity.",
+      "answered_by": "user:ops-analyst",
+      "answered_at": "2026-03-01T15:30:00Z"
+    }
+  ],
+  "tags": [
+    "crm",
+    "granularity",
+    "lineage"
+  ],
+  "wall_side": "public_side",
+  "read_acl_groups": [
+    "firm-all"
+  ],
+  "write_acl_groups": [
+    "fund-stewards"
+  ],
+  "auto_propose": true
+}

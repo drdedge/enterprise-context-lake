@@ -1,4 +1,4 @@
-import type { PersonaDTO, TemporalSnapshot } from "../types/api";
+import type { PersonaDTO, PrincipalMeDTO, TemporalSnapshot } from "../types/api";
 
 export function isMacPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -158,4 +158,25 @@ export function shortPersonaRole(persona: PersonaDTO): string {
     "user:revoked-analyst": "Revoked",
   };
   return map[persona.user_id] || persona.role_summary;
+}
+
+export function isStewardPrincipal(
+  me: PrincipalMeDTO | null | undefined,
+): boolean {
+  if (!me || me.actor_mode === "service") return false;
+  const groups = new Set(me.groups || []);
+  const roles = new Set(me.roles || []);
+  return (
+    groups.has("fund-stewards") ||
+    groups.has("compliance-oversight") ||
+    roles.has("fund_steward") ||
+    roles.has("compliance_reviewer") ||
+    roles.has("managing_director")
+  );
+}
+
+export function wallDotClass(wallSide?: string | null): string {
+  if (wallSide === "above_the_wall") return "bg-[#38BDF8]";
+  if (wallSide === "private_side") return "bg-[#F59E0B]";
+  return "bg-[#34D399]";
 }

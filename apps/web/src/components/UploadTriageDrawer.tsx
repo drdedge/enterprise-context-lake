@@ -17,7 +17,7 @@ import type {
   TopicDTO,
   UploadResponseDTO,
 } from "../types/api";
-import { formatShortDate } from "../utils/platform";
+import { formatShortDate, isStewardPrincipal } from "../utils/platform";
 
 interface UploadTriageDrawerProps {
   open: boolean;
@@ -70,12 +70,7 @@ export function UploadTriageDrawer({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const isSteward = Boolean(
-    me?.roles?.includes("fund_steward") ||
-      me?.roles?.includes("compliance_reviewer") ||
-      me?.groups?.includes("fund-stewards") ||
-      me?.groups?.includes("compliance-oversight"),
-  );
+  const isSteward = isStewardPrincipal(me);
 
   const loadInbox = async () => {
     setLoadingInbox(true);
