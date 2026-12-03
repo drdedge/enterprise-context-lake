@@ -1,6 +1,6 @@
 # Runbook 01: Claude Code & Desktop MCP Integration
 
-Connect Claude Code (or any Streamable HTTP / stdio MCP client) to Enterprise Context Lake's **Standard Primitives** (`/mcp`) and **Server-Side Code Mode** (`/mcp/codemode`) surfaces.
+Connect Claude Code (or any Streamable HTTP / stdio MCP client) to Boundmark's **Standard Primitives** (`/mcp`) and **Server-Side Code Mode** (`/mcp/codemode`) surfaces.
 
 ---
 
@@ -29,7 +29,7 @@ Place `.mcp.json` at the workspace root to register **both** MCP surfaces under 
 ```json
 {
   "mcpServers": {
-    "context-lake": {
+    "boundmark": {
       "type": "http",
       "url": "http://127.0.0.1:8000/mcp",
       "headers": {
@@ -38,7 +38,7 @@ Place `.mcp.json` at the workspace root to register **both** MCP surfaces under 
         "X-Mock-Channel-Mode": "direct"
       }
     },
-    "context-lake-codemode": {
+    "boundmark-codemode": {
       "type": "http",
       "url": "http://127.0.0.1:8000/mcp/codemode",
       "headers": {
@@ -65,7 +65,7 @@ For isolated stdio execution without running Uvicorn:
 ```json
 {
   "mcpServers": {
-    "context-lake-stdio": {
+    "boundmark-stdio": {
       "command": "C:\\Users\\david\\Documents\\Python\\enterprise-context-lake\\.venv\\Scripts\\python.exe",
       "args": ["-m", "context_mcp", "--mode", "primitive", "--user", "user:pm-credit"]
     }

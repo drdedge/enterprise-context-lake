@@ -1101,7 +1101,7 @@ class CuratorOtlpConfig(BaseModel):
 
     enabled: bool = False
     otlp_endpoint: str | None = None
-    service_name: str = "enterprise-context-lake-curator"
+    service_name: str = "boundmark-curator"
     allow_content: bool = False
     headers: dict[str, str] = Field(default_factory=dict)
 
@@ -1117,9 +1117,9 @@ class CuratorOtlpConfig(BaseModel):
     @classmethod
     def _norm_service_name(cls, value: Any) -> str:
         if value is None:
-            return "enterprise-context-lake-curator"
+            return "boundmark-curator"
         cleaned = str(value).strip()
-        return cleaned or "enterprise-context-lake-curator"
+        return cleaned or "boundmark-curator"
 
 
 class CuratorOtlpConfigPatch(BaseModel):

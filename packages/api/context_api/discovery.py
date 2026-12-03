@@ -15,9 +15,9 @@ def render_llms_txt(skills: list[KnowledgeItem]) -> str:
         for sk in skills
     ]
     lines = [
-        "# Enterprise Context Lake",
+        "# Boundmark — Governed Knowledge Twin for AI Agents",
         "",
-        "> Bitemporal institutional knowledge substrate with fail-closed MNPI wall barriers, decoupled claim/evidence ACLs, N-way conflict resolution, skill context subscriptions & push, dual FastMCP 4.2 + Server-Side Code Mode, and caller-isolated personal memory.",
+        "> Governed Knowledge Twin for AI Agents: bitemporal institutional knowledge substrate with fail-closed MNPI wall barriers, decoupled claim/evidence ACLs, N-way conflict resolution, skill context subscriptions & push, BYO-Traces nugget ingestion, dual FastMCP 4.2 + Server-Side Code Mode, and caller-isolated personal memory.",
         "",
         "## Agent & MCP Endpoints",
         "- Standard Typed FastMCP 4.2 (Streamable HTTP): `/mcp` (tools: `filter`, `search`, `read`, `neighbours`, `lookup`, `resolve_context`, `flag_knowledge_gap`, `propose_update`, `memory_upsert`, `read_wiki_structure`, `read_wiki_contents`, `ask_wiki_question`, `pull_skill_context`, `list_skill_subscriptions`, `subscribe_skill_context`, `unsubscribe_skill_context`, `skill_push`; resources: `context://memory/me`, `context://skills/{skill_id}`, `context://skills/{skill_id}/context`, plus native SEP-2640 `skill://{slug}/SKILL.md` and `skill://{slug}/context/*`)",
@@ -56,7 +56,8 @@ def render_llms_txt(skills: list[KnowledgeItem]) -> str:
 def build_agents_manifest(skills: list[KnowledgeItem]) -> dict[str, Any]:
     """Build structured `GET /agents` discovery manifest (ADR-005, ADR-010)."""
     return {
-        "name": "Enterprise Context Lake",
+        "name": "Boundmark",
+        "tagline": "Governed Knowledge Twin for AI Agents",
         "version": "0.1.0",
         "mcp_endpoint": "/mcp",
         "codemode_endpoint": "/mcp/codemode",

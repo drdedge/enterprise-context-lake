@@ -319,7 +319,7 @@ describe("deriveOtelWallPolicy fail-closed invariant", () => {
       otlp: {
         enabled: false,
         otlp_endpoint: "https://otel.example.com/v1/traces",
-        service_name: "enterprise-context-lake-curator",
+        service_name: "boundmark-curator",
         allow_content: false,
         headers: {},
       },
@@ -331,7 +331,7 @@ describe("deriveOtelWallPolicy fail-closed invariant", () => {
       otlp: {
         enabled: true,
         otlp_endpoint: null,
-        service_name: "enterprise-context-lake-curator",
+        service_name: "boundmark-curator",
         allow_content: true,
         headers: {},
       },
@@ -343,7 +343,7 @@ describe("deriveOtelWallPolicy fail-closed invariant", () => {
       otlp: {
         enabled: true,
         otlp_endpoint: "https://otel.example.com/v1/traces",
-        service_name: "enterprise-context-lake-curator",
+        service_name: "boundmark-curator",
         allow_content: false,
         headers: {},
       },
@@ -355,7 +355,7 @@ describe("deriveOtelWallPolicy fail-closed invariant", () => {
       otlp: {
         enabled: true,
         otlp_endpoint: "https://otel.example.com/v1/traces",
-        service_name: "enterprise-context-lake-curator",
+        service_name: "boundmark-curator",
         allow_content: true,
         headers: {},
       },

@@ -342,15 +342,15 @@ def _build_install_guides(slug: str, safe_slug: str, base_url: str) -> dict[str,
             "target_path": f".claude/skills/{safe_slug}/",
             "commands": [
                 f'mkdir -p .claude/skills && curl -fsSL "{base_url}/api/v1/skills/{url_slug}/bundle?format=zip" -o /tmp/{safe_slug}-skill.zip && unzip -oq /tmp/{safe_slug}-skill.zip -d .claude/skills/',
-                f'claude mcp add --transport http context-lake "{base_url}/mcp"',
+                f'claude mcp add --transport http boundmark "{base_url}/mcp"',
             ],
             "config_snippet": json.dumps(
                 {
                     "mcpServers": {
-                        "enterprise-context-lake": {
+                        "boundmark": {
                             "type": "http",
                             "url": f"{base_url}/mcp",
-                            "headers": {"Authorization": "Bearer ${CONTEXT_LAKE_TOKEN}"},
+                            "headers": {"Authorization": "Bearer ${BOUNDMARK_TOKEN}"},
                         }
                     }
                 },
@@ -366,9 +366,9 @@ def _build_install_guides(slug: str, safe_slug: str, base_url: str) -> dict[str,
             "config_snippet": json.dumps(
                 {
                     "mcpServers": {
-                        "enterprise-context-lake": {
+                        "boundmark": {
                             "url": f"{base_url}/mcp",
-                            "headers": {"Authorization": "Bearer ${CONTEXT_LAKE_TOKEN}"},
+                            "headers": {"Authorization": "Bearer ${BOUNDMARK_TOKEN}"},
                         }
                     }
                 },
@@ -397,11 +397,11 @@ def _build_install_guides(slug: str, safe_slug: str, base_url: str) -> dict[str,
             "config_snippet": json.dumps(
                 {
                     "mcpServers": {
-                        "enterprise-context-lake": {
+                        "boundmark": {
                             "transport": "streamable-http",
                             "url": f"{base_url}/mcp",
                             "skill_uri": f"skill://{safe_slug}/SKILL.md",
-                            "headers": {"Authorization": "Bearer ${CONTEXT_LAKE_TOKEN}"},
+                            "headers": {"Authorization": "Bearer ${BOUNDMARK_TOKEN}"},
                         }
                     }
                 },

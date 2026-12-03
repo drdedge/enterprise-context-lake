@@ -1,6 +1,6 @@
 # Steward Triage & Curator Operations Runbook
 
-Operational reference for **Enterprise Context Lake** stewards reviewing BYO-Traces knowledge nuggets and managing `CuratorConfig`, `CuratorScheduler`, and fail-closed OTel telemetry.
+Operational reference for **Boundmark** stewards reviewing BYO-Traces knowledge nuggets and managing `CuratorConfig`, `CuratorScheduler`, and fail-closed OTel telemetry.
 
 ## 1. Knowledge Nugget Triage Endpoints (Item 1)
 
@@ -43,7 +43,7 @@ Operational reference for **Enterprise Context Lake** stewards reviewing BYO-Tra
 - `otlp` (`CuratorOtlpConfig`):
   - `enabled` (`bool`, default `false`)
   - `otlp_endpoint` (`str | null`): Must use `http://` or `https://`; cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`) are rejected fail-closed and secret query params are stripped.
-  - `service_name` (`str`, default `"enterprise-context-lake-curator"`)
+  - `service_name` (`str`, default `"boundmark-curator"`)
   - `allow_content` (`bool`, default `false`): Controls whether trace attribute content is permitted on `public_side` spans.
   - `headers` (`dict[str, str]`): Optional OTLP HTTP headers; values are masked as `"***"` on all `GET /api/v1/curator/config` responses.
 

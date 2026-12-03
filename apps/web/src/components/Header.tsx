@@ -151,7 +151,8 @@ export function Header({
         <button
           type="button"
           onClick={() => onSelectView("home")}
-          className="flex shrink-0 items-center gap-2 rounded px-1 py-1 text-left text-sm font-medium tracking-tight text-[#FAFAFA] hover:bg-white/[0.04]"
+          title="Boundmark — Governed Knowledge Twin for AI Agents"
+          className="flex shrink-0 items-center gap-2 rounded px-1 py-1 text-left text-sm font-semibold tracking-tight text-[#FAFAFA] hover:bg-white/[0.04]"
         >
           <svg
             width="16"
@@ -179,7 +180,7 @@ export function Header({
               strokeLinecap="round"
             />
           </svg>
-          <span>Context Lake</span>
+          <span>Boundmark</span>
         </button>
 
         <nav aria-label="Primary" className="flex items-center gap-0.5">

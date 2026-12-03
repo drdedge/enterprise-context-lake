@@ -1,6 +1,6 @@
 # Interactive Clarification Interview Rubric
 
-Before submitting a `KnowledgeNugget` to **Enterprise Context Lake**, run a concise, structured Q&A interview with the user. Keep questions focused (typically 2–5 short questions total) and skip any question whose answer is already unambiguous from verified evidence.
+Before submitting a `KnowledgeNugget` to **Boundmark**, run a concise, structured Q&A interview with the user. Keep questions focused (typically 2–5 short questions total) and skip any question whose answer is already unambiguous from verified evidence.
 
 ## Part 1 — Target Scope & Granularity
 

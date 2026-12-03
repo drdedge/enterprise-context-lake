@@ -181,7 +181,7 @@ def get_skill_service(runtime: LakeRuntime) -> SkillContextService:
 
 
 class LakeSkillProvider(SkillCatalogProvider):
-    """Dynamic per-caller FastMCP 4.2 SkillCatalogProvider backed by Enterprise Context Lake.
+    """Dynamic per-caller FastMCP 4.2 SkillCatalogProvider backed by Boundmark.
 
     Every MCP request resolves the caller's Principal and materializes ONLY authorized skills
     and ONLY authorized subscribed context files. All generated files omit volatile timestamps
@@ -286,7 +286,7 @@ class LakeSkillProvider(SkillCatalogProvider):
                     frontmatter["metadata"] = extra_meta
 
                 desc = normalize_lf_text(
-                    sk.description or f"Enterprise Context Lake skill {name}"
+                    sk.description or f"Boundmark skill {name}"
                 ).strip()[:1024]
                 out.append(
                     Skill(

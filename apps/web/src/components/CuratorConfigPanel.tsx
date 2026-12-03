@@ -76,7 +76,7 @@ const FALLBACK_CONFIG: CuratorConfigDTO = {
   otlp: {
     enabled: false,
     otlp_endpoint: null,
-    service_name: "enterprise-context-lake-curator",
+    service_name: "boundmark-curator",
     allow_content: false,
     headers: {},
   },
@@ -124,7 +124,7 @@ export function CuratorConfigPanel({
     serverConfig.otlp.otlp_endpoint ?? "",
   );
   const [otlpServiceName, setOtlpServiceName] = useState(
-    serverConfig.otlp.service_name || "enterprise-context-lake-curator",
+    serverConfig.otlp.service_name || "boundmark-curator",
   );
   const [otlpAllowContent, setOtlpAllowContent] = useState(
     serverConfig.otlp.allow_content,
@@ -165,7 +165,7 @@ export function CuratorConfigPanel({
     setOtlpEnabled(cfg.otlp.enabled);
     setOtlpEndpoint(cfg.otlp.otlp_endpoint ?? "");
     setOtlpServiceName(
-      cfg.otlp.service_name || "enterprise-context-lake-curator",
+      cfg.otlp.service_name || "boundmark-curator",
     );
     setOtlpAllowContent(cfg.otlp.allow_content);
     setHeadersEdited(false);
@@ -260,7 +260,7 @@ export function CuratorConfigPanel({
           ? endpointValidation.normalized || otlpEndpoint.trim()
           : null,
         service_name:
-          otlpServiceName.trim() || "enterprise-context-lake-curator",
+          otlpServiceName.trim() || "boundmark-curator",
         allow_content: otlpAllowContent,
       };
       if (headersEdited) {
@@ -826,7 +826,7 @@ export function CuratorConfigPanel({
               disabled={!isSteward}
               value={otlpServiceName}
               onChange={(e) => setOtlpServiceName(e.target.value)}
-              placeholder="enterprise-context-lake-curator"
+              placeholder="boundmark-curator"
               className="h-8 rounded border border-white/[0.12] bg-[#0A0A0B] px-2.5 font-mono text-xs text-[#FAFAFA] placeholder-[#94949E] disabled:opacity-40"
             />
           </div>

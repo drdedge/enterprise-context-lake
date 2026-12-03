@@ -1,6 +1,6 @@
 # Knowledge Nugget Schema & Submission Contract
 
-Reference specification for submitting BYO-Traces knowledge nuggets to **Enterprise Context Lake** via REST, FastMCP tools, or Server-Side Code Mode.
+Reference specification for submitting BYO-Traces knowledge nuggets to **Boundmark** via REST, FastMCP tools, or Server-Side Code Mode.
 
 ## Canonical Enums
 
@@ -126,7 +126,7 @@ When routed as a nugget, the return object preserves legacy keys (`quarantined`,
 
 ## SSRF & Secret-Stripping Hygiene (`trace_url`)
 
-Enterprise Context Lake enforces `validate_no_ssrf` and `sanitize_uri_secrets` on every `trace_url`:
+Boundmark enforces `validate_no_ssrf` and `sanitize_uri_secrets` on every `trace_url`:
 
 1. Only `http://` and `https://` schemes are permitted (`file://`, `javascript:`, `data:`, `gopher://` are rejected).
 2. Loopback (`127.0.0.1`, `localhost`, `::1`), RFC1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local, and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`) are rejected fail-closed.

@@ -864,15 +864,16 @@ async def test_mcp_and_codemode_flag_knowledge_gap_backward_compat_and_nuggets(a
     assert bare_res["status"] == "ingested"
     assert await ctx.registry.store.get_knowledge_nugget(bare_res["nugget_id"], principal=pub) is not None
 
-    # 4. Discovery endpoints document /api/v1/knowledge/nuggets (brand unchanged)
+    # 4. Discovery endpoints document /api/v1/knowledge/nuggets under Boundmark branding
     from context_api.discovery import build_agents_manifest, render_llms_txt
 
     llms = render_llms_txt([])
     assert "/api/v1/knowledge/nuggets" in llms
-    assert "# Enterprise Context Lake" in llms
+    assert "# Boundmark — Governed Knowledge Twin for AI Agents" in llms
     manifest = build_agents_manifest([])
     assert manifest["nuggets_endpoint"] == "/api/v1/knowledge/nuggets"
-    assert manifest["name"] == "Enterprise Context Lake"
+    assert manifest["name"] == "Boundmark"
+    assert manifest["tagline"] == "Governed Knowledge Twin for AI Agents"
 
 
 # ---------------------------------------------------------------------------

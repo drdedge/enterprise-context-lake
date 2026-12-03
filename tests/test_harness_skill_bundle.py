@@ -695,7 +695,7 @@ async def test_bundle_security_revoked_401_invalid_format_422_and_host_sanitizat
         assert "evil.com" not in guides[key]["config_snippet"]
         # Config snippet remains valid JSON with zero injection
         parsed_cfg = json.loads(guides[key]["config_snippet"])
-        assert parsed_cfg["mcpServers"]["enterprise-context-lake"]["url"] == "http://localhost:8000/mcp"
+        assert parsed_cfg["mcpServers"]["boundmark"]["url"] == "http://localhost:8000/mcp"
 
 
 # ---------------------------------------------------------------------------
@@ -729,8 +729,8 @@ def test_skill_content_contracts_match_project_spec() -> None:
     # templates/mcp-config.json
     mcp_cfg = json.loads(kh_files["templates/mcp-config.json"])
     assert "mcpServers" in mcp_cfg
-    assert "/mcp" in mcp_cfg["mcpServers"]["enterprise-context-lake"]["url"]
-    assert "${CONTEXT_LAKE_TOKEN}" in json.dumps(mcp_cfg)
+    assert "/mcp" in mcp_cfg["mcpServers"]["boundmark"]["url"]
+    assert "${BOUNDMARK_TOKEN}" in json.dumps(mcp_cfg)
 
     # references/nugget-schema.md
     schema_doc = kh_files["references/nugget-schema.md"]

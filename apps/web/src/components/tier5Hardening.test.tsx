@@ -53,7 +53,7 @@ function makeConfigResponse(intervalMinutes: number): CuratorConfigResponseDTO {
       otlp: {
         enabled: false,
         otlp_endpoint: null,
-        service_name: "enterprise-context-lake-curator",
+        service_name: "boundmark-curator",
         allow_content: false,
         headers: {},
       },
@@ -73,7 +73,7 @@ function makeConfigResponse(intervalMinutes: number): CuratorConfigResponseDTO {
       active: false,
       wall_filter_enforced: true,
       otlp_endpoint: null,
-      service_name: "enterprise-context-lake-curator",
+      service_name: "boundmark-curator",
       allow_content: false,
       exported_traces: 0,
       dropped_traces: 0,

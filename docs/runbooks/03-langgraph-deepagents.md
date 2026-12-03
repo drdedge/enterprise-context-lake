@@ -1,6 +1,6 @@
 # Runbook 03: LangGraph & DeepAgents Harness (`ContextLakeBackend`)
 
-Wire Enterprise Context Lake into LangChain 1.5+, LangGraph 1.2+, and DeepAgents 0.7+ using the canonical `CompositeBackend` mount topology, `SKILL.md` `metadata.include_tools` tool activation, Gemini API (`langchain-google-genai`), and optional LangSmith tracing.
+Wire Boundmark into LangChain 1.5+, LangGraph 1.2+, and DeepAgents 0.7+ using the canonical `CompositeBackend` mount topology, `SKILL.md` `metadata.include_tools` tool activation, Gemini API (`langchain-google-genai`), and optional LangSmith tracing.
 
 ---
 
@@ -51,7 +51,7 @@ GEMINI_API_KEY=<your-gemini-api-key>
 GEMINI_MODEL=gemini-2.5-flash
 LANGSMITH_API_KEY=<optional-langsmith-api-key>
 LANGSMITH_TRACING=true
-LANGSMITH_PROJECT=enterprise-context-lake
+LANGSMITH_PROJECT=boundmark
 ```
 
 ### Runtime LLM Mode Switching

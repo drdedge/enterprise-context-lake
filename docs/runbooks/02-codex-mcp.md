@@ -1,6 +1,6 @@
 # Runbook 02: OpenAI Codex CLI MCP Integration
 
-Configure OpenAI Codex CLI (`~/.codex/config.toml` or project `.codex/config.toml`) to connect to Enterprise Context Lake over Streamable HTTP or stdio.
+Configure OpenAI Codex CLI (`~/.codex/config.toml` or project `.codex/config.toml`) to connect to Boundmark over Streamable HTTP or stdio.
 
 ---
 
@@ -9,11 +9,11 @@ Configure OpenAI Codex CLI (`~/.codex/config.toml` or project `.codex/config.tom
 Start the local server (`uvicorn context_api.main:app --host 127.0.0.1 --port 8000`) and configure both MCP endpoints:
 
 ```toml
-[mcp_servers.context_lake]
+[mcp_servers.boundmark]
 url = "http://127.0.0.1:8000/mcp"
 http_headers = { "X-Mock-User" = "user:public-analyst", "X-Mock-Actor-Mode" = "obo", "X-Mock-Channel-Mode" = "direct" }
 
-[mcp_servers.context_lake_codemode]
+[mcp_servers.boundmark_codemode]
 url = "http://127.0.0.1:8000/mcp/codemode"
 http_headers = { "X-Mock-User" = "user:public-analyst", "X-Mock-Actor-Mode" = "obo", "X-Mock-Channel-Mode" = "direct" }
 ```
@@ -23,9 +23,9 @@ http_headers = { "X-Mock-User" = "user:public-analyst", "X-Mock-Actor-Mode" = "o
 Replace `http_headers` with an environment-sourced OBO bearer token:
 
 ```toml
-[mcp_servers.context_lake]
-url = "https://context-lake.internal.example/mcp"
-bearer_token_env_var = "CONTEXT_LAKE_ENTRA_JWT"
+[mcp_servers.boundmark]
+url = "https://boundmark.internal.example/mcp"
+bearer_token_env_var = "BOUNDMARK_ENTRA_JWT"
 ```
 
 When `ENVIRONMENT=production` or `AUTH_MODE=entra_jwt`, all `X-Mock-*` headers and `Bearer mock:*` tokens are rejected with `401 Unauthorized`.
@@ -37,12 +37,12 @@ When `ENVIRONMENT=production` or `AUTH_MODE=entra_jwt`, all `X-Mock-*` headers a
 Use stdio when running Codex offline without a persistent HTTP server:
 
 ```toml
-[mcp_servers.context_lake_stdio]
+[mcp_servers.boundmark_stdio]
 command = "C:\\Users\\david\\Documents\\Python\\enterprise-context-lake\\.venv\\Scripts\\python.exe"
 args = ["-m", "context_mcp.server", "--mode", "primitive", "--user", "user:fund-steward", "--channel-mode", "direct"]
 env = { "CONTEXT_LAKE_LLM_MODE" = "deterministic" }
 
-[mcp_servers.context_lake_codemode_stdio]
+[mcp_servers.boundmark_codemode_stdio]
 command = "C:\\Users\\david\\Documents\\Python\\enterprise-context-lake\\.venv\\Scripts\\python.exe"
 args = ["-m", "context_mcp.server", "--mode", "codemode", "--user", "user:fund-steward", "--channel-mode", "direct"]
 ```

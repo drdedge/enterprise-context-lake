@@ -1,6 +1,6 @@
 # Runbook 05: Server-Side Code Mode Security & Node 24 Sandbox Architecture
 
-Enterprise Context Lake exposes Server-Side Code Mode at `/mcp/codemode` (`search_sdk` + `execute_code`), allowing agents to compose multi-hop queries, bitemporal diffs, and impact aggregations inside a zero-egress Node.js 24 isolate bound strictly to the caller's `PolicyPort`.
+Boundmark exposes Server-Side Code Mode at `/mcp/codemode` (`search_sdk` + `execute_code`), allowing agents to compose multi-hop queries, bitemporal diffs, and impact aggregations inside a zero-egress Node.js 24 isolate bound strictly to the caller's `PolicyPort`.
 
 ---
 

@@ -50,7 +50,7 @@ def create_app(
     compile_initial_snapshots: bool = True,
     ephemeral: bool = False,
 ) -> FastAPI:
-    """Create the configured Enterprise Context Lake FastAPI application (OpenAPI 3.1)."""
+    """Create the configured Boundmark FastAPI application (OpenAPI 3.1)."""
     ctx = runtime or build_runtime_context_sync(
         repo_root=repo_root,
         db_path=db_path,
@@ -86,12 +86,12 @@ def create_app(
                 await ctx.close()
 
     app = FastAPI(
-        title="Enterprise Context Lake",
+        title="Boundmark",
         version="0.1.0",
         description=(
-            "Bitemporal institutional knowledge substrate with fail-closed MNPI wall barriers, "
-            "decoupled claim/evidence ACLs, N-way conflicts, dual FastMCP + Server-Side Code Mode, "
-            "and DeepAgents harness."
+            "Boundmark — Governed Knowledge Twin for AI Agents: bitemporal institutional knowledge substrate "
+            "with fail-closed MNPI wall barriers, decoupled claim/evidence ACLs, N-way conflicts, "
+            "dual FastMCP + Server-Side Code Mode, and DeepAgents harness."
         ),
         lifespan=lifespan,
     )

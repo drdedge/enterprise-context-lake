@@ -139,9 +139,9 @@ def create_primitive_mcp_server(
 ) -> FastMCP:
     """Create Surface A FastMCP 4.2.6 server (`/mcp`) with typed primitive tools, Skills over MCP, and subscriptions."""
     mcp = FastMCP(
-        name="enterprise-context-lake",
+        name="boundmark",
         instructions=(
-            "Enterprise Context Lake MCP server: bitemporal institutional ontology, "
+            "Boundmark (Governed Knowledge Twin for AI Agents) MCP server: bitemporal institutional ontology, "
             "decoupled claim/evidence ACLs, N-way conflicts, skill context subscriptions & push, "
             "native FastMCP 4.2 Skills over MCP, and caller-scoped personal memory."
         ),
@@ -938,9 +938,9 @@ def create_primitive_mcp_server(
 def create_codemode_mcp_server(runtime: LakeRuntime) -> FastMCP:
     """Create Surface B FastMCP server (`/mcp/codemode`) exposing `search_sdk` + `execute_code`."""
     mcp = FastMCP(
-        name="enterprise-context-lake-codemode",
+        name="boundmark-codemode",
         instructions=(
-            "Enterprise Context Lake Server-Side Code Mode MCP: call search_sdk to discover "
+            "Boundmark Server-Side Code Mode MCP: call search_sdk to discover "
             "the frozen `lake` bridge, then execute_code to run multi-step JS queries inside a "
             "zero-egress Node 24 --permission isolate bound strictly to caller PolicyPort."
         ),

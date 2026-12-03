@@ -269,7 +269,7 @@ export function CommandPalette({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Search Context Lake"
+        aria-label="Search Boundmark"
         data-testid="cmdk-dialog"
         onKeyDown={handleKeyDown}
         className="w-full max-w-xl overflow-hidden rounded-xl border border-white/[0.1] bg-[#111113] shadow-2xl"

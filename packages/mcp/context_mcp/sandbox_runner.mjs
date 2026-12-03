@@ -1,4 +1,4 @@
-// Enterprise Context Lake — Zero-Egress Node 24 --permission Code Mode Runner
+// Boundmark — Zero-Egress Node 24 --permission Code Mode Runner
 // Launched with: node --permission --max-old-space-size=64 sandbox_runner.mjs
 // ZERO --allow-fs-*, ZERO --allow-child-process, ZERO --allow-worker, ZERO --allow-addons,
 // and stripped environment variables (no secrets in process.env).
@@ -88,7 +88,7 @@ async function runUserCode(frame) {
   // Create an isolated VM context with string code generation and WASM disabled.
   // This blocks eval() and Function("...") escapes from inside the sandbox.
   const context = vm.createContext(Object.create(null), {
-    name: "context-lake-codemode-sandbox",
+    name: "boundmark-codemode-sandbox",
     codeGeneration: { strings: false, wasm: false },
   });
 
